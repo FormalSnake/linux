@@ -8059,7 +8059,7 @@ int dcp_poweron(struct platform_device *pdev)
 			WRITE_ONCE(dcp->typec_poweron_hpd, false);
 		}
 	} else if (dcp->hdmi_hpd) {
-		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		bool connected = dcp_fixed_hdmi_hpd_level(dcp);
 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
 		/* A yielded hybrid is about to take a Type-C display. */
@@ -8435,7 +8435,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 			dcp_dptx_disconnect(dcp, 1);
 		}
 	} else if (dcp->hdmi_hpd) {
-		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		bool connected = dcp_fixed_hdmi_hpd_level(dcp);
 		if (!connected) {
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);

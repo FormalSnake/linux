@@ -1568,7 +1568,70 @@ static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
 }
 #endif
 
+static void dcp_s2r_test_noop_work(struct work_struct *work)
+{
+}
+
+static bool dcp_s2r_test_negctrl_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
+{
+	return true;
+}
+
+static int dcp_s2r_test_negctrl_hpd_high(struct apple_dcp *dcp)
+{
+	return 1;
+}
+
+/*
+ * Negative control: connected fixed-HDMI external DCP (J773g T8132 fw 27.2)
+ * must stop its firmware and power down its display domains on DPMS off.
+ */
+static void dcp_s2r_ext_hdmi_dpms_power_down(struct kunit *test)
+{
+	struct property power = { .name = "apple,display-power" };
+	struct dcp_s2r_test_ctx *ctx =
+		dcp_s2r_test_setup(test, &apple_dcp_hw_t8132_dcpext_v27);
+	struct apple_dcp *dcp = ctx->dcp;
+	struct platform_device pdev = {};
+
+	ctx->node.properties = &power;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->s2r_dt_layout_ok = true;
+	dcp->s2r_dt_layout = dcp_s2r_t8140;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	dcp->hdmi_off_ready = true;
+	dcp->ext_idle_initialized = true;
+	dcp->typec_work_enabled = true;
+	mutex_init(&dcp->hdmi_off_lock);
+	mutex_init(&dcp->ext_idle_lock);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	INIT_LIST_HEAD(&dcp->iomfb.pending);
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_swap_watchdog);
+	INIT_DELAYED_WORK(&dcp->hdmi_off_unplug_wq, dcp_hdmi_off_unplug_work);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, dcp_s2r_test_noop_work);
+	init_waitqueue_head(&dcp->channels_idle_wq);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	platform_set_drvdata(&pdev, dcp);
+
+	kunit_activate_static_stub(test, _dcp_poweroff, dcp_s2r_test_negctrl_poweroff);
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level,
+				   dcp_s2r_test_negctrl_hpd_high);
+	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
+
+	dcp_poweroff(&pdev);
+
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_power_down),
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
 	KUNIT_CASE(dcp_s2r_t6000_dcpext_sleep_13_5),
