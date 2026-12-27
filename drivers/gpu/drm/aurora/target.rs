@@ -1176,6 +1176,21 @@ impl SksmTargets {
         self.take_all().discard(vm);
     }
 
+    /// Bytes pinned by this graph's grown target objects (records, TPC, meta, retired).
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        for obj in [self.records.as_ref(), self.tpc.as_ref(), self.meta.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            bytes = bytes.saturating_add(obj.mem.size() as u64);
+        }
+        for (obj, _) in self.retired.iter() {
+            bytes = bytes.saturating_add(obj.mem.size() as u64);
+        }
+        bytes
+    }
+
     /// Detach all grown target objects without allocating or acquiring `vm.inner`, resetting
     /// the target layout to its defaults. Callers holding `Queue::inner` discard the returned
     /// [`TakenTargets`] outside `Queue::inner`.

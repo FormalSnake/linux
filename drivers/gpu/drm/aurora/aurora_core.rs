@@ -4424,8 +4424,14 @@ mod tests {
     #[test] fn test_private_memory_headroom() {
         let gib = 1u64 << 30;
         let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
-        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
-            ledger.fits(51 * gib, || 55 * gib));
+        let h = |avail| gem::MemHeadroom { avail, swap_free: 0, evictable_anon: 0 };
+        // Physical headroom is enforced even below 50% of RAM (no 50%-RAM bypass).
+        checks!(
+            !ledger.fits(gib, || h(0)),
+            ledger.fits(gib, || h(5 * gib)),
+            !ledger.fits(51 * gib, || h(52 * gib)),
+            ledger.fits(51 * gib, || h(55 * gib)),
+        );
     }
 
     #[test] fn test_private_memory_budget() {
@@ -4595,16 +4601,15 @@ mod tests {
             field("unreclaimable_limit ") => Some(gem::pct_of(ram, 67)),
         );
 
-        // Private commitments may exceed the fixed pin limit. Only resident
-        // pages contribute to the shrinker and IdleVms::reclaim scan target.
+        // Private commitments may exceed the fixed pin limit without triggering any
+        // 50%-RAM speculative scan; only real headroom shortfalls or OS shrinker demand reclaim.
         let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let page = chip::PAGE_SIZE as u64;
         let private = ok!(gem::MemReservation::private(&ledger, client, &file, 1));
         eqs!(gem::MemReservation::private(&ledger, page, &file, 1).err() => Some(ENOMEM),
-            ledger.scan_target(client) => 0);
+            ledger.held_bytes() => 0);
         private.update_held(ram / 2);
-        eqs!(ledger.held_bytes() => ram / 2, ledger.scan_target(0) => 0,
-            ledger.scan_target(page) => page);
+        eqs!(ledger.held_bytes() => ram / 2);
         private.set_madv_locked(1);
         eqs!(file.purgeable() => ram / 2);
         private.update_held(0);
