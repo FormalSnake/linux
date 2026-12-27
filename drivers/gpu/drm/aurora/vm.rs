@@ -1729,6 +1729,8 @@ pub(crate) struct Vm {
     last_submit: AtomicU64,
     last_restore: AtomicU64,
     ledger: Arc<gem::Ledger>,
+    /// Accounting of the file that owns this VM.
+    file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
     asid_fence: AtomicU64,
     user_released: AtomicBool,
@@ -1871,6 +1873,7 @@ impl Vm {
                 last_submit: AtomicU64::new(0),
                 last_restore: AtomicU64::new(0),
                 ledger: ledger.clone(),
+                file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),
                 asid_fence: AtomicU64::new(0),
                 user_released: AtomicBool::new(false),
@@ -2041,9 +2044,10 @@ impl Vm {
 
         if displaced_bytes > 0 {
             ddev.registration_data_with(|reg| {
+                let reserve = reg.ledger.client_headroom_reserve(&self.file_mem, displaced_bytes);
                 let adm = reg.ledger.headroom_admission(
                     displaced_bytes,
-                    reg.ledger.reserve(),
+                    reserve,
                     shim::mem_headroom,
                 );
                 if adm.shortfall > 0 && reg.ledger.has_reclaimable_activity() {
