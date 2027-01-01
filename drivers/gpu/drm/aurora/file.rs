@@ -372,7 +372,8 @@ fn trigger_idle_scratch_reclaim(
 ///    to `purge_target`.
 /// 2. Non-blocking async reclaim of idle SKSM scratch pools (even when `swap_free == 0`).
 /// 3. Preserved idle private BOs of idle VMs other than `exclude_uid`, oldest idle first, up to
-///    `idle_after_purge(purged, scratch_kicked)`.
+///    `idle_after_purge(purged, scratch_kicked)`. A VM is idle once it has submitted nothing
+///    for `idle_ms`.
 ///
 /// Returns `(total_sync_freed, target_met)`.
 /// Direct reclaim gets here with any lock held, so this only tries the locks it needs and drops
@@ -383,6 +384,7 @@ fn reclaim_vms_split(
     vms: &[(Arc<Vm>, Queues)],
     exclude_uid: Option<u64>,
     purge_target: u64,
+    idle_ms: u64,
     idle_after_purge: impl FnOnce(u64, u64) -> u64,
     release: impl FnOnce(TsDropList),
 ) -> (u64, bool) {
@@ -414,7 +416,7 @@ fn reclaim_vms_split(
             if exclude_uid.is_some_and(|own| vm.uid() == own) {
                 return 0;
             }
-            vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| {
+            vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, idle_ms, |attached| {
                 queues_drained(fw, vm, queues, attached)
             })
         },
@@ -602,6 +604,7 @@ impl IdleShrinker {
             pages = pages.saturating_add(vm.reclaim_idle_count(
                 gem::SHRINK_BO_BYTES,
                 include_preserved,
+                crate::vm::SHRINK_IDLE_MS,
                 |attached| queues_drained(&owner.fw, vm, queues, attached),
             ));
         }
@@ -645,6 +648,7 @@ impl IdleShrinker {
                 &list,
                 None,
                 target,
+                crate::vm::SHRINK_IDLE_MS,
                 |purged, scratch_kicked| {
                     shrinker_preserved_target(
                         target,
@@ -739,6 +743,7 @@ impl IdleVms {
             &snapshot,
             exclude_uid,
             adm.shortfall,
+            crate::vm::IDLE_RECLAIM_MS,
             |purged, _scratch_kicked| adm.idle_target_after_purge(purged),
             drop,
         );
@@ -772,6 +777,7 @@ impl IdleVms {
             &snapshot,
             exclude_uid,
             purge_target,
+            crate::vm::IDLE_RECLAIM_MS,
             |purged, _scratch_kicked| {
                 if !has_swap {
                     0
@@ -1840,25 +1846,29 @@ mod tests {
     #[test]
     fn test_restore_backoff_suppresses_immediate_re_eviction() {
         let freq = 24_000_000u64; // 24 MHz Apple Silicon arch timer
-        let idle_ticks = freq * crate::vm::IDLE_RECLAIM_MS / 1000;
+        let idle_ms = crate::vm::IDLE_RECLAIM_MS;
+        let idle_ticks = freq * idle_ms / 1000;
         let backoff_ticks = freq * crate::vm::RESTORE_BACKOFF_MS / 1000;
         let submit_at = 10 * freq;
 
         // Never restored (last_restore == 0): eligible once 250 ms idle has passed.
-        assert!(!crate::vm::idle_timers_elapsed(submit_at + idle_ticks - 1, freq, submit_at, 0));
-        assert!(crate::vm::idle_timers_elapsed(submit_at + idle_ticks, freq, submit_at, 0));
+        let never = |now| crate::vm::idle_timers_elapsed(now, freq, idle_ms, submit_at, 0);
+        assert!(!never(submit_at + idle_ticks - 1));
+        assert!(never(submit_at + idle_ticks));
 
         // Restored at t = submit_at: even after 250 ms (and 1999 ms), backoff suppresses eviction.
         let restore_at = submit_at;
         assert!(!crate::vm::idle_timers_elapsed(
             submit_at + idle_ticks,
             freq,
+            idle_ms,
             submit_at,
             restore_at,
         ));
         assert!(!crate::vm::idle_timers_elapsed(
             restore_at + backoff_ticks - 1,
             freq,
+            idle_ms,
             submit_at,
             restore_at,
         ));
@@ -1867,9 +1877,27 @@ mod tests {
         assert!(crate::vm::idle_timers_elapsed(
             restore_at + backoff_ticks,
             freq,
+            idle_ms,
             submit_at,
             restore_at,
         ));
+    }
+
+    #[test]
+    fn test_shrinker_leaves_a_slowly_drawing_vm() {
+        let freq = 24_000_000u64;
+        let submit_at = 10 * freq;
+        let elapsed = |idle_ms, after_ms: u64| {
+            crate::vm::idle_timers_elapsed(
+                submit_at + freq * after_ms / 1000, freq, idle_ms, submit_at, 0,
+            )
+        };
+
+        // A frame of 400 ms: fair game for an allocation that would fail, not for the shrinker.
+        assert!(elapsed(crate::vm::IDLE_RECLAIM_MS, 400));
+        assert!(!elapsed(crate::vm::SHRINK_IDLE_MS, 400));
+        assert!(!elapsed(crate::vm::SHRINK_IDLE_MS, crate::vm::SHRINK_IDLE_MS - 1));
+        assert!(elapsed(crate::vm::SHRINK_IDLE_MS, crate::vm::SHRINK_IDLE_MS));
     }
 
     #[test]
