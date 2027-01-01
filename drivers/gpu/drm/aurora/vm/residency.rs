@@ -4,20 +4,25 @@
 
 use super::*;
 
-/// Minimum idle time since last submit before a VM is eligible for preserved-BO eviction.
+/// Minimum idle time since last submit before an allocation that is short of memory may evict
+/// the preserved BOs of a VM.
 pub(crate) const IDLE_RECLAIM_MS: u64 = 250;
+/// The same for the OS shrinker. Reclaim keeps calling it until the whole VM is evicted, and the
+/// next submit brings all of it back, so a VM that still draws, however slowly, is not idle here.
+pub(crate) const SHRINK_IDLE_MS: u64 = 2000;
 /// Post-restore quiet window suppressing immediate re-eviction after a VM restores displaced BOs.
 pub(crate) const RESTORE_BACKOFF_MS: u64 = 2000;
 
-/// Whether both the idle window since `last_submit` and any post-restore backoff since
+/// Whether both the `idle_ms` window since `last_submit` and any post-restore backoff since
 /// `last_restore` (0 means never restored) have elapsed.
 pub(crate) fn idle_timers_elapsed(
     now: u64,
     freq: u64,
+    idle_ms: u64,
     last_submit: u64,
     last_restore: u64,
 ) -> bool {
-    let idle_ticks = freq.saturating_mul(IDLE_RECLAIM_MS) / 1000;
+    let idle_ticks = freq.saturating_mul(idle_ms) / 1000;
     if now.saturating_sub(last_submit) < idle_ticks {
         return false;
     }
@@ -399,11 +404,16 @@ impl Vm {
         bo_freed.saturating_add(spare_freed)
     }
 
-    pub(super) fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
+    pub(super) fn idle_reclaim_eligible(
+        &self,
+        idle_ms: u64,
+        drained: impl FnOnce(u32) -> bool,
+    ) -> bool {
         let attached = self.active_queues.load(Ordering::Acquire);
         idle_timers_elapsed(
             shim::timer_counter(),
             shim::timer_freq(),
+            idle_ms,
             self.last_submit.load(Ordering::Relaxed),
             self.last_restore.load(Ordering::Relaxed),
         )
@@ -426,6 +436,7 @@ impl Vm {
         &self,
         min_bytes: usize,
         include_preserved: bool,
+        idle_ms: u64,
         drained: impl FnOnce(u32) -> bool,
     ) -> u64 {
         if self.is_faulted()
@@ -435,7 +446,7 @@ impl Vm {
             return 0;
         }
         let Some(inner) = self.inner.try_lock() else { return 0 };
-        let idle = include_preserved && self.idle_reclaim_eligible(drained);
+        let idle = include_preserved && self.idle_reclaim_eligible(idle_ms, drained);
         let mut seen = [0usize; 64];
         let mut seen_n = 0usize;
         let mut bytes = (inner.pt.spare_pages() as u64).saturating_mul(PAGE_SIZE as u64);
@@ -467,6 +478,7 @@ impl Vm {
         &self,
         target: u64,
         min_bytes: usize,
+        idle_ms: u64,
         drained: impl FnOnce(u32) -> bool,
     ) -> u64 {
         if target == 0 {
@@ -478,7 +490,7 @@ impl Vm {
             if newly_closed { self.residency.reopen(); }
             0
         };
-        if !self.idle_reclaim_eligible(drained) {
+        if !self.idle_reclaim_eligible(idle_ms, drained) {
             return abort();
         }
 

@@ -105,10 +105,10 @@ use self::mappings::{
 use self::mappings::{
     MAX_COALESCED_TLBI_RANGES, DISJOINT_RUN_UNORDERED_CAP, reclaim_bind_batch_pt, TsVmapEntry,
 };
-pub(crate) use self::residency::Residency;
+pub(crate) use self::residency::{Residency, IDLE_RECLAIM_MS, SHRINK_IDLE_MS};
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::residency::{
-    idle_timers_elapsed, pick_victim_by_target, IDLE_RECLAIM_MS, RESTORE_BACKOFF_MS,
+    idle_timers_elapsed, pick_victim_by_target, RESTORE_BACKOFF_MS,
 };
 use self::tier3::VmTier3RenderScratch;
 #[cfg(CONFIG_KUNIT = "y")]

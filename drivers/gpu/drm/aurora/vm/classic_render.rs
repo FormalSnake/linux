@@ -743,7 +743,7 @@ impl Vm {
         let held = {
             let Some(_inner) = self.inner.try_lock() else { return OpenPairStep::Wait(idle) };
             hold_idle_pair(&self.residency, &self.classic_render_prep, || {
-                self.idle_reclaim_eligible(drained)
+                self.idle_reclaim_eligible(IDLE_RECLAIM_MS, drained)
             })
         };
         let Some(_prep) = held else { return OpenPairStep::Wait(idle) };
