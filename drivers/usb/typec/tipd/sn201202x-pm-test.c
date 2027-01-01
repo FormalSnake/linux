@@ -52,6 +52,7 @@ struct sn201202x_test {
 	bool events;
 	__le64 event, mask;
 	__le32 status;
+	bool status_fails;
 	/* The controller refuses every command */
 	bool cmd_refused;
 };
@@ -118,6 +119,8 @@ static int sn201202x_test_read_cmd(struct spmi_controller *ctrl, u8 opcode, u8 s
 			memcpy(buf, &t->event, min(len, sizeof(t->event)));
 		else if (t->selected == SN201202X_TEST_INT_MASK1)
 			memcpy(buf, &t->mask, min(len, sizeof(t->mask)));
+		else if (t->selected == SN201202X_TEST_STATUS && t->status_fails)
+			return -EIO;
 		else if (t->selected == SN201202X_TEST_STATUS)
 			memcpy(buf, &t->status, min(len, sizeof(t->status)));
 		else if (t->selected == SN201202X_TEST_CMD1 && t->cmd_refused)
@@ -758,6 +761,16 @@ static void sn201202x_sleep_mask_plug_test(struct kunit *test)
 	t->status = 0;
 	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
 	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	/* Acknowledged, so the wake must know of it even if the port can't be read */
+	t->sn.cd.sleep_plug = true;
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_PLUG_EVENT);
+	t->status_fails = true;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	t->status_fails = false;
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->event), 0);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.sleep_plug);
 	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
 }
 

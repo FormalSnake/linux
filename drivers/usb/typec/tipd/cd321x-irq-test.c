@@ -20,7 +20,11 @@
 #define TEST_REG_SYSTEM_POWER_STATE 0x20
 #define TEST_REG_POWER_STATUS	0x3f
 #define TEST_REG_RX_IDENTITY_SOP 0x48
+#define TEST_REG_DP_SID_STATUS	0x58
 #define TEST_REG_DATA_STATUS	0x5f
+
+/* How long a port has to stay unchanged before it is applied */
+#define TEST_DEBOUNCE_MS	500
 
 /*
  * The controller latches events in INT_EVENT1 until they are written to
@@ -40,6 +44,7 @@ struct cd321x_test_ctrl {
 	unsigned int data_reads;
 	u16 pwr_status;
 	struct usb_pd_identity identity;
+	struct tps6598x_dp_sid_status_reg dp_sid;
 	/* A reset puts these at their defaults */
 	u8 power_state;
 	u64 int_mask;
@@ -86,6 +91,9 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 	case TEST_REG_DATA_STATUS:
 		ctrl->data_reads++;
 		memcpy(val, &ctrl->data_status, min(val_size, sizeof(ctrl->data_status)));
+		break;
+	case TEST_REG_DP_SID_STATUS:
+		memcpy(val, &ctrl->dp_sid, min(val_size, sizeof(ctrl->dp_sid)));
 		break;
 	case TEST_REG_STATUS:
 		if (ctrl->failing_status_reads) {
@@ -338,6 +346,355 @@ static void cd321x_irq_power_role_change_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->cd.update_status.status, t->ctrl.status);
 	KUNIT_EXPECT_EQ(test, t->cd.update_status.pwr_status, t->ctrl.pwr_status);
 	KUNIT_EXPECT_EQ(test, t->cd.tps.pwr_status, t->ctrl.pwr_status);
+}
+
+static void cd321x_test_no_update(struct work_struct *work)
+{
+}
+
+/* A port whose updates apply nothing, for tests of when they are due. */
+static struct cd321x_test *cd321x_test_debounce_port(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	INIT_DELAYED_WORK(&t->cd.update_work, cd321x_test_no_update);
+	return t;
+}
+
+/* Queue an update far longer than the debounce, and return when it is due. */
+static unsigned long cd321x_test_queue_update(struct cd321x_test *t)
+{
+	mod_delayed_work(system_freezable_wq, &t->cd.update_work, 60 * HZ);
+	return t->cd.update_work.timer.expires;
+}
+
+/* Whether the update due at @due got a new debounce, which may be over already. */
+static bool cd321x_test_restarted(struct cd321x_test *t, unsigned long due)
+{
+	return !delayed_work_pending(&t->cd.update_work) ||
+	       t->cd.update_work.timer.expires != due;
+}
+
+/* Raise @event with an update queued; returns whether it restarted the debounce. */
+static bool cd321x_test_restarts(struct kunit *test, struct cd321x_test *t, u64 event)
+{
+	unsigned long due = cd321x_test_queue_update(t);
+
+	cd321x_test_raise(&t->ctrl, event);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	return cd321x_test_restarted(t, due);
+}
+
+static const struct property_entry cd321x_test_sn201202x_props[] = {
+	PROPERTY_ENTRY_STRING("compatible", "apple,sn201202x"),
+	{}
+};
+
+/* An SN201202x with a monitor whose HPD is high, before its events are read. */
+static struct cd321x_test *cd321x_test_monitor(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_debounce_port(test);
+
+	KUNIT_ASSERT_EQ(test, device_create_managed_software_node(t->cd.tps.dev,
+								  cd321x_test_sn201202x_props,
+								  NULL), 0);
+	t->cd.tps.data = tipd_hw_variants[TIPD_VARIANT_SN201202X];
+	t->ctrl.status = TPS_STATUS_PLUG_PRESENT;
+	t->ctrl.pwr_status = TPS_POWER_STATUS_CONNECTION_MASK;
+	t->ctrl.data_status = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_DP_CONNECTION |
+			      CD321X_DATA_STATUS_HPD_LEVEL;
+	return t;
+}
+
+/*
+ * A monitor that raises IRQ_HPD about every 30 ms until the display driver answers.
+ * The answer takes the update that registers the partner and attaches the display,
+ * so the update must not wait for the end of it.
+ */
+static void cd321x_irq_hpd_stream_keeps_update_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_monitor(test);
+	unsigned int i;
+
+	t->ctrl.data_status |= CD321X_DATA_STATUS_HPD_IRQ;
+	t->ctrl.dp_sid.status_rx = cpu_to_le32(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+
+	for (i = 0; i < 4; i++) {
+		KUNIT_EXPECT_FALSE(test, cd321x_test_restarts(test, t,
+							      SN201202X_INT_DP_SID_UPDATE));
+		KUNIT_EXPECT_TRUE(test, t->cd.update_status.dp_sid_irq);
+		/* The bit can go between two requests. */
+		t->ctrl.data_status ^= CD321X_DATA_STATUS_HPD_IRQ;
+		t->ctrl.dp_sid.status_rx ^= cpu_to_le32(DP_STATUS_IRQ_HPD);
+	}
+}
+
+/* A port that is still changing is not applied halfway. */
+static void cd321x_change_restarts_debounce_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_debounce_port(test);
+
+	t->ctrl.status = TPS_STATUS_PLUG_PRESENT;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+
+	t->ctrl.pwr_status = TPS_POWER_STATUS_CONNECTION_MASK;
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarts(test, t,
+						     APPLE_CD_REG_INT_POWER_STATUS_UPDATE));
+	t->ctrl.data_status = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_USB2_CONNECTION;
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarts(test, t,
+						     APPLE_CD_REG_INT_DATA_STATUS_UPDATE));
+	t->ctrl.data_status |= TPS_DATA_STATUS_DP_CONNECTION | CD321X_DATA_STATUS_HPD_LEVEL;
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarts(test, t,
+						     APPLE_CD_REG_INT_DATA_STATUS_UPDATE));
+	/* Out and in again between two reads: the plug bounces, though STATUS reads the same. */
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarts(test, t, APPLE_CD_REG_INT_PLUG_EVENT));
+}
+
+/*
+ * The same bounce while the port is being read afresh: the read acknowledges the
+ * plug event, or an interrupt does before the read and queues nothing itself.
+ */
+static void cd321x_revalidated_plug_restarts_debounce_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_debounce_port(test);
+	unsigned long due;
+
+	t->ctrl.status = TPS_STATUS_PLUG_PRESENT;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+
+	due = cd321x_test_queue_update(t);
+	t->ctrl.failing_event_reads = 1;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_test_interrupt(t);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0);
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarted(t, due));
+
+	due = cd321x_test_queue_update(t);
+	t->ctrl.failing_event_reads = 1;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_test_interrupt(t);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarted(t, due));
+}
+
+/*
+ * Until the first DP status event, HPD is what DATA_STATUS says. That event can
+ * say low with both registers as they were. Repeats of it are no change.
+ */
+static void cd321x_first_hpd_low_restarts_debounce_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_monitor(test);
+
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, t->cd.update_status.dp_sid_hpd_low);
+
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarts(test, t, SN201202X_INT_DP_SID_UPDATE));
+	KUNIT_EXPECT_TRUE(test, t->cd.update_status.dp_sid_hpd_low);
+	KUNIT_EXPECT_FALSE(test, cd321x_test_restarts(test, t, SN201202X_INT_DP_SID_UPDATE));
+}
+
+/* The same report, acknowledged by an interrupt or a fresh read while a read fails. */
+static void cd321x_revalidated_hpd_low_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_monitor(test);
+	unsigned long due;
+
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+
+	due = cd321x_test_queue_update(t);
+	t->ctrl.failing_event_reads = 1;
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_DP_SID_UPDATE);
+	cd321x_test_interrupt(t);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0);
+	KUNIT_EXPECT_TRUE(test, t->cd.update_status.dp_sid_event);
+	KUNIT_EXPECT_TRUE(test, t->cd.update_status.dp_sid_hpd_low);
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarted(t, due));
+
+	t->cd.update_status.dp_sid_hpd_low = false;
+	due = cd321x_test_queue_update(t);
+	t->ctrl.failing_status_reads = 1;
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_DP_SID_UPDATE);
+	cd321x_test_interrupt(t);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_TRUE(test, t->cd.update_status.dp_sid_hpd_low);
+	KUNIT_EXPECT_TRUE(test, cd321x_test_restarted(t, due));
+
+	/* A report of the partner that left says nothing about the next one. */
+	t->cd.update_status.dp_sid_hpd_low = false;
+	t->ctrl.failing_status_reads = 1;
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_DP_SID_UPDATE);
+	cd321x_test_interrupt(t);
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_FALSE(test, t->cd.update_status.dp_sid_hpd_low);
+}
+
+/* A display that left with HPD low does not keep the next one disconnected. */
+static void cd321x_replug_drops_hpd_low_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_monitor(test);
+	const struct cd321x_status *queued = &t->cd.update_status;
+
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_DP_SID_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_ASSERT_TRUE(test, queued->dp_sid_hpd_low);
+
+	/* Out and in again before the update runs */
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, queued->dp_sid_event);
+	KUNIT_EXPECT_FALSE(test, queued->dp_sid_hpd_low);
+
+	/* What the new one says with its plug event counts. */
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT | SN201202X_INT_DP_SID_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, queued->dp_sid_hpd_low);
+
+	/* An unplug that only STATUS shows yet */
+	t->ctrl.status = 0;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_POWER_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, queued->dp_sid_event);
+	KUNIT_EXPECT_FALSE(test, queued->dp_sid_hpd_low);
+}
+
+/*
+ * A display in use is replugged between two reads, and the next one has the same
+ * identity and lanes. The HPD low that the last one reported does not count for it,
+ * and its own first report restarts the link of a polled port.
+ */
+static void cd321x_replug_active_display_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_monitor(test);
+	const struct cd321x_status *queued = &t->cd.update_status;
+
+	t->ctrl.dp_sid.status_rx = cpu_to_le32(DP_STATUS_HPD_STATE);
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	/* As the update leaves it */
+	t->cd.state_valid = true;
+	t->cd.dp_sid_valid = true;
+	t->cd.dp_status = DP_STATUS_HPD_STATE;
+
+	t->ctrl.dp_sid.status_rx = 0;
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_DP_SID_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_ASSERT_TRUE(test, queued->dp_sid_hpd_low);
+
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, queued->dp_sid_hpd_low);
+	KUNIT_EXPECT_FALSE(test, t->cd.dp_sid_valid);
+
+	t->ctrl.dp_sid.status_rx = cpu_to_le32(DP_STATUS_HPD_STATE);
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_DP_SID_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, queued->dp_sid_event);
+	KUNIT_EXPECT_TRUE(test, queued->dp_sid_hpd_low);
+}
+
+/* Settle a plugged-in port, as its first update does. */
+static void cd321x_test_settle(struct kunit *test, struct cd321x_test *t)
+{
+	t->cd.pm.phase = CD321X_PM_RUNNING;
+	t->ctrl.status = TPS_STATUS_PLUG_PRESENT;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+}
+
+/*
+ * A wake applies its first read at once only if no plug event came since the port
+ * last settled, also one that an interrupt took while the port could not be applied.
+ */
+static void cd321x_wake_after_plug_event_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_debounce_port(test);
+	struct device *dev = t->cd.tps.dev;
+
+	INIT_DELAYED_WORK(&t->cd.resume_work, cd321x_test_no_update);
+
+	cd321x_test_settle(test, t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	tipd_complete(dev);
+	KUNIT_EXPECT_TRUE(test, t->cd.wake_apply);
+
+	/* While the system enters sleep */
+	cd321x_test_settle(test, t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	tipd_complete(dev);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_FALSE(test, t->cd.wake_apply);
+
+	/* Before it, with a failed read that the sleep keeps from being repeated */
+	cd321x_test_settle(test, t);
+	t->ctrl.failing_status_reads = 1;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_test_interrupt(t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	tipd_complete(dev);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_FALSE(test, t->cd.wake_apply);
+}
+
+/* Raise an IRQ_HPD with a read due just within the debounce, which must stay due then. */
+static void cd321x_test_keeps_read(struct kunit *test, struct cd321x_test *t)
+{
+	struct delayed_work *read = &t->cd.resume_work;
+	unsigned long due;
+
+	mod_delayed_work(system_freezable_wq, read,
+			 msecs_to_jiffies(TEST_DEBOUNCE_MS) - 1);
+	due = read->timer.expires;
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_DP_SID_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, read->timer.expires, due);
+}
+
+/*
+ * A monitor that keeps raising IRQ_HPD while a mux is held up, or while reads
+ * fail, brings the recovery's read forward but does not put it off.
+ */
+static void cd321x_irq_hpd_stream_keeps_recovery_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_monitor(test);
+	struct delayed_work *read = &t->cd.resume_work;
+	unsigned int i;
+
+	INIT_DELAYED_WORK(read, cd321x_test_no_update);
+	t->ctrl.dp_sid.status_rx = cpu_to_le32(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+
+	scoped_guard(mutex, &t->cd.tps.lock)
+		cd321x_pm_mux_held(&t->cd.pm, jiffies_to_msecs(jiffies));
+	mod_delayed_work(system_freezable_wq, read, msecs_to_jiffies(CD321X_MUX_RETRY_MAX_MS));
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_DP_SID_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, time_before_eq(read->timer.expires, jiffies +
+					       msecs_to_jiffies(TEST_DEBOUNCE_MS)));
+
+	for (i = 0; i < 4; i++)
+		cd321x_test_keeps_read(test, t);
+
+	t->ctrl.failing_status_reads = 4;
+	for (i = 0; i < 4; i++)
+		cd321x_test_keeps_read(test, t);
 }
 
 static void cd321x_failed_event_read_recovers_test(struct kunit *test)
@@ -872,6 +1229,15 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_irq_acknowledges_events_test),
 	KUNIT_CASE(cd321x_irq_data_role_change_test),
 	KUNIT_CASE(cd321x_irq_power_role_change_test),
+	KUNIT_CASE(cd321x_irq_hpd_stream_keeps_update_test),
+	KUNIT_CASE(cd321x_change_restarts_debounce_test),
+	KUNIT_CASE(cd321x_revalidated_plug_restarts_debounce_test),
+	KUNIT_CASE(cd321x_first_hpd_low_restarts_debounce_test),
+	KUNIT_CASE(cd321x_revalidated_hpd_low_test),
+	KUNIT_CASE(cd321x_replug_drops_hpd_low_test),
+	KUNIT_CASE(cd321x_replug_active_display_test),
+	KUNIT_CASE(cd321x_wake_after_plug_event_test),
+	KUNIT_CASE(cd321x_irq_hpd_stream_keeps_recovery_test),
 	KUNIT_CASE(cd321x_failed_event_read_recovers_test),
 	KUNIT_CASE(cd321x_failed_status_read_recovers_test),
 	KUNIT_CASE(cd321x_failed_read_after_giving_up_test),

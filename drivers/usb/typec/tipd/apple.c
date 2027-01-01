@@ -440,6 +440,7 @@ static bool cd321x_dp_hpd(const struct cd321x *cd321x, const struct cd321x_statu
 static void cd321x_dp_sid_event(struct cd321x *cd321x)
 {
 	u32 rx = le32_to_cpu(cd321x->dp_sid_status.status_rx);
+	bool hpd_low = cd321x->update_status.dp_sid_hpd_low;
 
 	if (!cd321x_uses_dp_sid(&cd321x->tps) ||
 	    !(cd321x->tps.data_status & TPS_DATA_STATUS_DP_CONNECTION))
@@ -450,11 +451,14 @@ static void cd321x_dp_sid_event(struct cd321x *cd321x)
 	else if (rx & DP_STATUS_IRQ_HPD)
 		cd321x->update_status.dp_sid_irq = true;
 	else if (cd321x_dp_sid_coalesced_hpd_low(!cd321x->tps.irq,
-						 cd321x->dp_sid_valid,
+						 cd321x->dp_sid_valid || cd321x->dp_sid_replug,
 						 cd321x->state_valid,
 						 cd321x->state.alt == cd321x->port_altmode_dp,
 						 cd321x->dp_status, rx))
 		cd321x->update_status.dp_sid_hpd_low = true;
+	/* The first DP status can take HPD low while every register reads as before. */
+	if (!hpd_low && cd321x->update_status.dp_sid_hpd_low)
+		cd321x->restart_debounce = true;
 	dev_dbg(cd321x->tps.dev, "DP status %#x\n", rx);
 }
 
@@ -758,6 +762,54 @@ static void tipd_boot_order_done(struct tps6598x *tps)
 	tps->boot_usbw_due = false;
 }
 
+/* The partner left: what its DP status events said is not the next partner's. */
+static void cd321x_forget_dp_sid(struct cd321x *cd321x)
+{
+	cd321x->dp_sid_due = false;
+	cd321x->dp_sid_replug |= cd321x->dp_sid_valid;
+	cd321x->dp_sid_valid = false;
+	cd321x->update_status.dp_sid_event = false;
+	cd321x->update_status.dp_sid_hpd_low = false;
+	cd321x->update_status.dp_sid_irq = false;
+}
+
+/*
+ * Note what the registers do not show of events that are acknowledged, until the
+ * port is next read: that read can come later, when this one fails.
+ */
+static void cd321x_note_events(struct cd321x *cd321x, u64 event)
+{
+	lockdep_assert_held(&cd321x->tps.lock);
+	if (event & APPLE_CD_REG_INT_PLUG_EVENT) {
+		/* A wake's first read is no longer a quiet one, see cd321x_connect() */
+		cd321x->wake_apply = false;
+		cd321x->restart_debounce = true;
+		cd321x->plug_event = true;
+		cd321x_forget_dp_sid(cd321x);
+	}
+	if (event & tipd_apple_irq_mask(&cd321x->tps) & SN201202X_INT_DP_SID_UPDATE)
+		cd321x->dp_sid_due = true;
+}
+
+/*
+ * Read the port again within the debounce. A read that is due by then stays where
+ * it is, or events that keep coming would put it off for as long as they do. What
+ * it reads gets a debounce of its own, see cd321x_connect().
+ */
+static void cd321x_read_soon(struct cd321x *cd321x)
+{
+	unsigned long delay = msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS);
+	struct delayed_work *read = &cd321x->resume_work;
+
+	lockdep_assert_held(&cd321x->tps.lock);
+	/* A pending work without a timer is queued to run now. */
+	if (delayed_work_pending(read) &&
+	    (!timer_pending(&read->timer) ||
+	     time_before_eq(read->timer.expires, jiffies + delay)))
+		return;
+	mod_delayed_work(system_freezable_wq, read, delay);
+}
+
 static void cd321x_retry_revalidation(struct cd321x *cd321x, bool reconnect)
 {
 	lockdep_assert_held(&cd321x->tps.lock);
@@ -1003,10 +1055,14 @@ static void cd321x_update_work(struct work_struct *work)
 			cd321x_dp_joins_usb(cd321x, &st);
 
 	/* A new DP connection: its DP status counts once one is signalled. */
-	if (!new_connected || was_disconnected || !dp_connected || dp_mode_changed)
+	if (!new_connected || was_disconnected || !dp_connected || dp_mode_changed) {
 		cd321x->dp_sid_valid = false;
-	if (dp_connected && st.dp_sid_event)
+		cd321x->dp_sid_replug = false;
+	}
+	if (dp_connected && st.dp_sid_event) {
 		cd321x->dp_sid_valid = true;
+		cd321x->dp_sid_replug = false;
+	}
 	dp_hpd = cd321x_dp_hpd(cd321x, &st);
 	/* Feed the effective legacy sink level into the shared HPD policy. */
 	if (!dp_hpd)
@@ -1286,6 +1342,31 @@ retry:
 	cd321x_retry_revalidation(cd321x, ret != -EAGAIN);
 }
 
+/*
+ * Whether the port differs from what the last event left queued. A sink keeps
+ * raising IRQ_HPD until it is served, which takes the update that is queued, so
+ * that bit alone is no change.
+ */
+static bool cd321x_port_changed(const struct cd321x *cd321x)
+{
+	const struct cd321x_status *queued = &cd321x->update_status;
+	const struct tps6598x *tps = &cd321x->tps;
+	u32 data = queued->data_status ^ tps->data_status;
+	u32 rx = le32_to_cpu(queued->dp_sid_status.status_rx ^ cd321x->dp_sid_status.status_rx);
+
+	return queued->status != tps->status ||
+	       queued->pwr_status != tps->pwr_status ||
+	       (data & ~CD321X_DATA_STATUS_HPD_IRQ) ||
+	       (rx & ~DP_STATUS_IRQ_HPD) ||
+	       queued->dp_sid_status.configure != cd321x->dp_sid_status.configure ||
+	       memcmp(&queued->partner_identity, &tps->partner_identity,
+		      sizeof(queued->partner_identity)) ||
+	       memcmp(&queued->intel_vid_status, &cd321x->intel_vid_status,
+		      sizeof(queued->intel_vid_status)) ||
+	       memcmp(&queued->usb4_status, &cd321x->usb4_status,
+		      sizeof(queued->usb4_status));
+}
+
 static void cd321x_queue_status(struct cd321x *cd321x)
 {
 	cd321x->dp_irq_hpd =
@@ -1437,6 +1518,9 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 	plug_changed = (tps->status ^ status) & TPS_STATUS_PLUG_PRESENT;
 	if (plug_changed)
 		cd321x->wake_apply = false;
+	/* STATUS can show it before the plug event comes. */
+	if (plug_changed && !(status & TPS_STATUS_PLUG_PRESENT))
+		cd321x_forget_dp_sid(cd321x);
 	if (cd321x->pm.phase == CD321X_PM_APPLY) {
 		if (cd321x->wake_apply && (status & TPS_STATUS_PLUG_PRESENT))
 			delay = 0;
@@ -1448,14 +1532,15 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 	if (plug_changed)
 		cd321x_macos_cable(cd321x, status & TPS_STATUS_PLUG_PRESENT);
 	tps->status = status;
+	if (cd321x_port_changed(cd321x))
+		cd321x->restart_debounce = true;
 	cd321x_queue_status(cd321x);
 	/* A plug or power IRQ alone does not refresh the cached cable metadata. */
 	if (cd321x_pm_event(&cd321x->pm))
 		mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
 	/* A held mux waits out its backoff only while nothing else happens. */
 	if (cd321x_pm_mux_event(&cd321x->pm))
-		mod_delayed_work(system_freezable_wq, &cd321x->resume_work,
-				 msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
+		cd321x_read_soon(cd321x);
 	if (!cd321x_pm_can_update(&cd321x->pm))
 		return 0;
 	/*
@@ -1474,8 +1559,19 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 	 * cancel_delayed_work() and schedule_delayed_work() pair can lose a cable
 	 * event in that window because the latter sees the running work as busy.
 	 * The worker consumes every accumulated status change on its next pass.
+	 *
+	 * Only a port that is still changing restarts the debounce. A monitor can raise
+	 * IRQ_HPD some 30 times a second until the display driver answers it, and
+	 * restarting on those would keep this update from ever attaching the display.
 	 */
-	mod_delayed_work(system_freezable_wq, &cd321x->update_work, msecs_to_jiffies(delay));
+	if (cd321x->restart_debounce || !delay)
+		mod_delayed_work(system_freezable_wq, &cd321x->update_work,
+				 msecs_to_jiffies(delay));
+	else
+		queue_delayed_work(system_freezable_wq, &cd321x->update_work,
+				   msecs_to_jiffies(delay));
+	cd321x->restart_debounce = false;
+	cd321x->plug_event = false;
 
 	return 0;
 }
@@ -1495,9 +1591,7 @@ static int cd321x_ack_events(struct tps6598x *tps)
 	if (ret || !event)
 		return ret;
 	trace_cd321x_irq(event);
-	/* A plug event latched while asleep: a cable came or went, see cd321x_connect() */
-	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
-		cd321x->wake_apply = false;
+	cd321x_note_events(cd321x, event);
 
 	return tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
 }
@@ -1508,8 +1602,7 @@ static void cd321x_event_lost(struct cd321x *cd321x)
 	lockdep_assert_held(&cd321x->tps.lock);
 	cd321x->wake_apply = false;
 	if (cd321x_pm_event_lost(&cd321x->pm))
-		mod_delayed_work(system_freezable_wq, &cd321x->resume_work,
-				 msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
+		cd321x_read_soon(cd321x);
 }
 
 /**
@@ -1601,7 +1694,10 @@ static void cd321x_resume_work(struct work_struct *work)
 			goto retry;
 		if (!tps->data->read_data_status(tps))
 			goto retry;
+		if (cd321x->dp_sid_due)
+			cd321x_dp_sid_event(cd321x);
 	}
+	cd321x->dp_sid_due = false;
 
 	/* Also report a cable removed during sleep, even if its IRQ was lost. */
 	cd321x_pm_snapshot_ready(&cd321x->pm);
@@ -1910,9 +2006,12 @@ static void cd321x_complete_locked(struct cd321x *cd321x)
 			cd321x_rearm_debug_link(cd321x);
 	}
 	if (cd321x_pm_resume(&cd321x->pm)) {
-		/* Not after a dark wake, which sleeps again at once, or a controller set up again */
-		cd321x->wake_apply = cd321x->sleep_plug && !pm_dark_wake() &&
-				     !cd321x->pm.setup_pending;
+		/*
+		 * Not after a dark wake, which sleeps again at once, a controller set up again, or
+		 * a plug event that was acknowledged before or during the sleep and not applied
+		 */
+		cd321x->wake_apply = cd321x->sleep_plug && !cd321x->plug_event &&
+				     !pm_dark_wake() && !cd321x->pm.setup_pending;
 		mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
 	}
 }
@@ -2018,7 +2117,7 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st)
 {
 	/* The PDO count, then the first PDO, vSafe5V, which carries the flags */
 	u8 caps[1 + sizeof(u32)];
-	u64 event;
+	u64 event = 0;
 	int ret;
 
 	lockdep_assert_held(&tps->lock);
@@ -2027,6 +2126,7 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st)
 	ret = tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event);
 	if (!ret && event)
 		ret = tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	cd321x_note_events(container_of(tps, struct cd321x, tps), event);
 	if (ret)
 		return ret;
 	st->contaminant_event = event & SN201202X_INT_LDCM_UPDATE;
@@ -2074,18 +2174,23 @@ static u64 cd321x_sleep_wake_events(const struct tps6598x *tps)
 bool cd321x_sleep_mask(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
-	bool moved;
+	bool plug;
 	u64 event = 0;
 	u32 status;
 	int ret;
 
 	guard(mutex)(&tps->lock);
+	plug = cd321x->sleep_plug;
 	tps->sleep_masked = true;
 	ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, cd321x_sleep_wake_events(tps));
 	if (!ret)
 		ret = tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event);
 	if (!ret && event)
 		ret = tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	cd321x_note_events(cd321x, event);
+	/* Also for a cable swapped for another: the wake's read gets the debounce */
+	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
+		cd321x->sleep_plug = false;
 	if (!ret && (event & APPLE_CD_REG_INT_PLUG_EVENT))
 		ret = tps6598x_read32(tps, TPS_REG_STATUS, &status);
 	if (ret) {
@@ -2102,10 +2207,7 @@ bool cd321x_sleep_mask(struct tps6598x *tps)
 	/* A wet port's plug counts as gone, as in cd321x_connect(), which @sleep_plug is from */
 	if (tps->contaminant_ops && tps->contaminant != TYPEC_CONTAMINANT_NONE)
 		status &= ~TPS_STATUS_PLUG_PRESENT;
-	moved = !(status & TPS_STATUS_PLUG_PRESENT) != !cd321x->sleep_plug;
-	/* Also for a cable swapped for another: the wake's read gets the debounce */
-	cd321x->sleep_plug = false;
-	return moved;
+	return !(status & TPS_STATUS_PLUG_PRESENT) != !plug;
 }
 EXPORT_SYMBOL_GPL(cd321x_sleep_mask);
 
@@ -2172,24 +2274,27 @@ int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u3
 
 	lockdep_assert_held(&tps->lock);
 	ret = tps6598x_block_read(tps, TPS_REG_INT_EVENT1, event, CD321X_WAKE_EVENT_LEN);
-	if (!ret)
-		ret = tps6598x_block_write(tps, TPS_REG_INT_CLEAR1, event, CD321X_WAKE_EVENT_LEN);
 	if (ret)
 		return ret;
+	ret = tps6598x_block_write(tps, TPS_REG_INT_CLEAR1, event, CD321X_WAKE_EVENT_LEN);
 	low = get_unaligned_le64(event);
+	cd321x_note_events(cd321x, low);
 	if (low & APPLE_CD_REG_INT_PLUG_EVENT) {
 		cd321x->sleep_plug = false;
 		cd321x->plug_moved = true;
 	}
+	if (ret)
+		return ret;
 	cd321x_check_setup(cd321x, low);
 
 	ret = tps6598x_read32(tps, TPS_REG_STATUS, status);
 	if (ret)
 		return ret;
-	if (low & tipd_apple_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE) {
+	if (cd321x->dp_sid_due) {
 		if (!tps->data->read_data_status(tps))
 			return -EIO;
 		cd321x_dp_sid_event(cd321x);
+		cd321x->dp_sid_due = false;
 		*data_status = tps->data_status;
 		return 0;
 	}
@@ -2296,9 +2401,7 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 			cd321x_poll_plug_level(cd321x);
 		goto err_unlock;
 	}
-	/* A cable came or went: a wake's first read is no longer a quiet one, see cd321x_connect() */
-	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
-		cd321x->wake_apply = false;
+	cd321x_note_events(cd321x, event);
 
 	ret = tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
 	if (ret) {
@@ -2336,13 +2439,13 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	}
 
 	if (((plug || (changed & TPS_STATUS_DATAROLE)) && (status & TPS_STATUS_PLUG_PRESENT)) ||
-	    (event & (APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
-		      (tipd_apple_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)))) {
+	    (event & APPLE_CD_REG_INT_DATA_STATUS_UPDATE) || cd321x->dp_sid_due) {
 		if (!tps->data->read_data_status(tps))
 			goto err_lost;
 	}
-	if (event & tipd_apple_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)
-		cd321x_dp_sid_event(container_of(tps, struct cd321x, tps));
+	if (cd321x->dp_sid_due)
+		cd321x_dp_sid_event(cd321x);
+	cd321x->dp_sid_due = false;
 
 	/* Can be called uncondtionally since it will check for any changes itself */
 	cd321x_connect(tps, status);

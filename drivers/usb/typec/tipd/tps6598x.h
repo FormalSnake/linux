@@ -562,6 +562,8 @@ struct cd321x {
 	u32 dp_conf;
 	/* SN201202x: the partner's DP status is current for this DP connection */
 	bool dp_sid_valid;
+	/* It was, before a plug event or an unplug: a route still up needs its link restarted */
+	bool dp_sid_replug;
 	struct typec_thunderbolt_switch *tbt_switch;
 	/* The PD driver stops tbt_switch; read without tps.lock by cd321x_session_pm() */
 	bool tbt_pd_ordered;
@@ -592,6 +594,12 @@ struct cd321x {
 	/* A plug was in when the sleep began, and a wake's first port state is still to be applied */
 	bool sleep_plug;
 	bool wake_apply;
+	/* The port changed since the debounce last started, maybe with no register that shows it */
+	bool restart_debounce;
+	/* A plug event came that no debounce has followed yet */
+	bool plug_event;
+	/* The partner sent a DP status that is still to be read, see cd321x_dp_sid_event() */
+	bool dp_sid_due;
 	/* cd321x_wake_events() took a plug event, for cd321x_resumed() */
 	bool plug_moved;
 	/* J714s: macOS's USBw 0x00 after an attach is due at the next update */
