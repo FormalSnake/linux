@@ -866,6 +866,7 @@ pub(crate) struct AuroraGemData {
     pub(crate) readonly_mmap: bool,
     pub(crate) userptr: Option<UserptrPin>,
     pub(crate) size_bytes: usize,
+    pub(crate) scan_mark: crate::vm::ScanMark,
     reservation: MemReservation,
     /// Whether PRIME may export the object (`export`).
     exportable: bool,
@@ -909,6 +910,7 @@ impl gem::DriverObject for AuroraGemData {
             readonly_mmap: args.readonly_mmap,
             userptr: args.userptr,
             size_bytes: size,
+            scan_mark: crate::vm::ScanMark::new(),
             reservation: args.reservation,
             exportable: args.exportable,
             sg_seek <- new_mutex!(shim::SgSeekCache::new()),

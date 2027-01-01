@@ -1404,6 +1404,8 @@ pub(crate) struct VmClassicRenderState {
 struct VmInner {
     pt: ManuallyDrop<PgTable>,
     mappings: Mappings,
+    /// Number of the last `sum_once_per_bo` scan.
+    scan: u64,
     binding: AsidBinding,
     binding_claim: Option<QuotaClaim>,
 }
@@ -1619,6 +1621,29 @@ pub(crate) fn idle_timers_elapsed(
         }
     }
     true
+}
+
+/// The last mapping scan that counted this BO. Only the VM a BO is private to scans it, with
+/// `VmInner` locked, so scans of one BO never overlap.
+pub(crate) struct ScanMark(AtomicU64);
+
+impl ScanMark {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+}
+
+/// Sum the bytes of the BOs behind `mappings`, each BO once however many aliases it has.
+/// `scan` numbers the scans of one VM and starts at 0, which no scan uses.
+pub(crate) fn sum_once_per_bo<'a>(
+    scan: &mut u64,
+    mappings: impl IntoIterator<Item = (&'a ScanMark, u64)>,
+) -> u64 {
+    *scan += 1;
+    mappings
+        .into_iter()
+        .filter(|(mark, _)| mark.0.swap(*scan, Ordering::Relaxed) != *scan)
+        .fold(0, |sum, (_, bytes)| sum.saturating_add(bytes))
 }
 
 /// Pick the next preserved-BO victim for a remaining scan target of `rem` bytes.
@@ -1907,6 +1932,7 @@ impl Vm {
                 inner <- new_mutex!(VmInner {
                     pt: ManuallyDrop::new(pt),
                     mappings: Mappings::new(),
+                    scan: 0,
                     binding: AsidBinding::new(),
                     binding_claim: None,
                 }),
@@ -2013,33 +2039,18 @@ impl Vm {
         // before running shortfall reclaim so lock order (`candidates -> vm.inner`) is preserved
         // and DONTNEED purges on this VM can make progress.
         let displaced_bytes = {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
             if !self.residency.closed() {
                 return Ok(());
             }
-            let mut seen = [0usize; 64];
-            let mut seen_n = 0usize;
-            let mut bytes = 0u64;
-            for (_, m) in inner.mappings.tree.iter() {
-                if !m.evicted {
-                    continue;
-                }
-                let Some(bo) = m._bo.as_ref() else { continue };
-                let missing = bo.net_unpopulated_bytes();
-                if missing == 0 {
-                    continue;
-                }
-                let ptr = core::ptr::from_ref(&**bo) as usize;
-                if seen[..seen_n].contains(&ptr) {
-                    continue;
-                }
-                if seen_n < seen.len() {
-                    seen[seen_n] = ptr;
-                    seen_n += 1;
-                }
-                bytes = bytes.saturating_add(missing);
-            }
-            bytes
+            let VmInner { mappings, scan, .. } = &mut *inner;
+            sum_once_per_bo(
+                scan,
+                mappings.tree.iter().filter(|(_, m)| m.evicted).filter_map(|(_, m)| {
+                    let bo = m._bo.as_ref()?;
+                    Some((&bo.scan_mark, bo.net_unpopulated_bytes()))
+                }),
+            )
         };
 
         if displaced_bytes > 0 {
@@ -2213,7 +2224,7 @@ impl Vm {
     }
 
     /// Count reclaimable pages on this VM for the OS shrinker without allocating, blocking,
-    /// or mutating state: DONTNEED objects and spare PT pages on any healthy VM, plus idle
+    /// or reclaiming: DONTNEED objects and spare PT pages on any healthy VM, plus idle
     /// preserved private objects on idle VMs when `include_preserved` is true (swap available).
     pub(crate) fn reclaim_idle_count(
         &self,
@@ -2227,29 +2238,20 @@ impl Vm {
         {
             return 0;
         }
-        let Some(inner) = self.inner.try_lock() else { return 0 };
+        let Some(mut inner) = self.inner.try_lock() else { return 0 };
         let idle = include_preserved && self.idle_reclaim_eligible(drained);
-        let mut seen = [0usize; 64];
-        let mut seen_n = 0usize;
-        let mut bytes = (inner.pt.spare_pages() as u64).saturating_mul(PAGE_SIZE as u64);
-        for (_, m) in inner.mappings.tree.iter() {
-            let Some(bo) = m._bo.as_ref() else { continue };
-            let eligible = (!m.evicted && bo.purge_candidate(self.uid))
-                || (idle && bo.size() >= min_bytes && bo.reclaimable(self.uid));
-            if !eligible {
-                continue;
-            }
-            let ptr = core::ptr::from_ref(&**bo) as usize;
-            if seen[..seen_n].contains(&ptr) {
-                continue;
-            }
-            if seen_n < seen.len() {
-                seen[seen_n] = ptr;
-                seen_n += 1;
-            }
-            bytes = bytes.saturating_add(bo.resident_bytes());
-        }
-        bytes / PAGE_SIZE as u64
+        let VmInner { pt, mappings, scan, .. } = &mut *inner;
+        let spare = (pt.spare_pages() as u64).saturating_mul(PAGE_SIZE as u64);
+        let bytes = sum_once_per_bo(
+            scan,
+            mappings.tree.iter().filter_map(|(_, m)| {
+                let bo = m._bo.as_ref()?;
+                let eligible = (!m.evicted && bo.purge_candidate(self.uid))
+                    || (idle && bo.size() >= min_bytes && bo.reclaimable(self.uid));
+                eligible.then(|| (&bo.scan_mark, bo.resident_bytes()))
+            }),
+        );
+        spare.saturating_add(bytes) / PAGE_SIZE as u64
     }
 
     /// Revoke reclaimable objects on this idle VM until `target` bytes are freed (or bounded

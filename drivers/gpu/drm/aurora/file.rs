@@ -1958,6 +1958,21 @@ mod tests {
     }
 
     #[test]
+    fn test_bo_scan_counts_aliases_once_past_64_bos() {
+        use crate::vm::{sum_once_per_bo, ScanMark};
+        const MIB: u64 = 1 << 20;
+        let small = [const { ScanMark::new() }; 64];
+        let large = ScanMark::new();
+        let mut scan = 0;
+        // 64 BOs of 1 MiB, then 16 aliases of one 64 MiB BO. A second scan counts the same.
+        for _ in 0..2 {
+            let mappings = (0..80)
+                .map(|i| small.get(i).map_or((&large, 64 * MIB), |mark| (mark, MIB)));
+            assert_eq!(sum_once_per_bo(&mut scan, mappings), 128 * MIB);
+        }
+    }
+
+    #[test]
     fn test_idle_pool_warm_bytes_count_has_zero_side_effects() {
         struct MockGraph {
             warm: bool,
