@@ -51,6 +51,7 @@ typedef int32_t s32;
 #define brcmf_dbg(...) ((void)0)
 #define bphy_err(...) ((void)drvr)
 #define WRITE_ONCE(x,v) ((x)=(v))
+#define time_before(a,b) ((long)((a)-(b))<0)
 /* join_wedge.h: how long a scan the firmware refused while idle is left open. */
 /* WEDGE_DEFINE */
 #define GFP_KERNEL 0
@@ -64,7 +65,7 @@ struct brcmf_if { struct brcmf_pub *drvr; int id; };
 struct brcmf_cfg80211_vif { struct wireless_dev wdev; unsigned long sme_state; struct brcmf_if *ifp; bool up; };
 struct timer_list { unsigned long expires; unsigned calls; };
 typedef int (*run_fn)(struct brcmf_cfg80211_info *,struct brcmf_if *,struct cfg80211_scan_request *);
-struct brcmf_cfg80211_info { struct brcmf_pub *pub; unsigned long scan_status; struct cfg80211_scan_request *scan_request; struct {run_fn run;} escan_info; struct {struct {struct brcmf_cfg80211_vif *vif;} bss_idx[2];} p2p; struct timer_list escan_timeout; u32 int_escan_map; bool scan_busy_deferred; };
+struct brcmf_cfg80211_info { struct brcmf_pub *pub; unsigned long scan_status; unsigned long scan_suppress_end; struct cfg80211_scan_request *scan_request; struct {run_fn run;} escan_info; struct {struct {struct brcmf_cfg80211_vif *vif;} bss_idx[2];} p2p; struct timer_list escan_timeout; u32 int_escan_map; bool scan_busy_deferred; };
 /* The idle predicate decides whether a busy refusal is a wedge, not a timeout. */
 static bool brcmf_wedge_idle(struct brcmf_cfg80211_info *c) {(void)c;return false;}
 static struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) {return w->cfg;}
@@ -122,9 +123,11 @@ int main(void) {
  reset();request.n_channels=97;change_count=true;
  assert(brcmf_cfg80211_scan(&wiphy,&request)==0);assert(cfg.escan_timeout.expires==jiffies+24280);controls++;
  for(int k=0;k<5;k++) {
-  reset();request.n_channels=97;if(k==0)vif.up=false;else if(k==4)vif.sme_state=1;else cfg.scan_status=1UL<<(k-1);
+  reset();request.n_channels=97;cfg.scan_suppress_end=jiffies+1;if(k==0)vif.up=false;else if(k==4)vif.sme_state=1;else cfg.scan_status=1UL<<(k-1);
   assert(brcmf_cfg80211_scan(&wiphy,&request)<0);assert(firmware_calls==0);assert(cfg.escan_timeout.calls==0);controls++;
  }
+ reset();request.n_channels=97;cfg.scan_status=1UL<<BRCMF_SCAN_STATUS_SUPPRESS;cfg.scan_suppress_end=jiffies;
+ assert(brcmf_cfg80211_scan(&wiphy,&request)==0);assert(firmware_calls==1);assert(!test_bit(BRCMF_SCAN_STATUS_SUPPRESS,&cfg.scan_status));controls++;
  for(int k=0;k<3;k++) {
   reset();request.n_channels=97;if(k==0)prep_error=-EIO;else if(k==1)ie_error=-EIO;else firmware_error=-EIO;
   assert(brcmf_cfg80211_scan(&wiphy,&request)==-EIO);assert(!test_bit(0,&cfg.scan_status));assert(cfg.scan_request==NULL);assert(cfg.escan_timeout.calls==0);controls++;
@@ -159,7 +162,7 @@ def main():
     helper = re.sub(r'^#include.*\n', '', (path / 'scan_timeout.h').read_text(), flags=re.M)
     wedge = define((path / 'join_wedge.h').read_text(), 'BRCMF_WEDGE_BUSY_ABORT_MS')
     tests = (path / 'scan_timeout_test.c').read_text()
-    foreground = function(cfg, 'brcmf_cfg80211_scan')
+    foreground = function(cfg, 'brcmf_scan_suppressed') + '\n' + function(cfg, 'brcmf_cfg80211_scan')
     internal = function(cfg, 'brcmf_start_internal_escan')
     cases = '\n'.join(function(tests, n) for n in ('brcmf_scan_timeout_channels', 'brcmf_scan_timeout_all_bands'))
     out = args.output or Path(tempfile.mkdtemp(prefix='brcmf-scan-controls-'))

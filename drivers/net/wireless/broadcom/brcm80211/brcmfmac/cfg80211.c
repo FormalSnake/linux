@@ -1695,6 +1695,18 @@ brcmf_do_escan(struct brcmf_if *ifp, struct cfg80211_scan_request *request)
 	return err;
 }
 
+/* A critical protocol session blocks scans for its duration, not longer. */
+static bool brcmf_scan_suppressed(struct brcmf_cfg80211_info *cfg)
+{
+	if (!test_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status))
+		return false;
+	if (time_before(jiffies, cfg->scan_suppress_end))
+		return true;
+
+	clear_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status);
+	return false;
+}
+
 static s32
 brcmf_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 {
@@ -1719,7 +1731,7 @@ brcmf_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 			 cfg->scan_status);
 		return -EAGAIN;
 	}
-	if (test_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status)) {
+	if (brcmf_scan_suppressed(cfg)) {
 		bphy_err(drvr, "Scanning suppressed: status (%lu)\n",
 			 cfg->scan_status);
 		return -EAGAIN;
@@ -5092,7 +5104,7 @@ brcmf_cfg80211_sched_scan_start(struct wiphy *wiphy,
 	brcmf_dbg(SCAN, "Enter: n_match_sets=%d n_ssids=%d\n",
 		  req->n_match_sets, req->n_ssids);
 
-	if (test_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status)) {
+	if (brcmf_scan_suppressed(cfg)) {
 		bphy_err(drvr, "Scanning suppressed: status=%lu\n",
 			 cfg->scan_status);
 		return -EAGAIN;
@@ -7965,6 +7977,7 @@ static int brcmf_cfg80211_crit_proto_start(struct wiphy *wiphy,
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_cfg80211_vif *vif;
+	int err;
 
 	vif = container_of(wdev, struct brcmf_cfg80211_vif, wdev);
 
@@ -7973,10 +7986,15 @@ static int brcmf_cfg80211_crit_proto_start(struct wiphy *wiphy,
 		return -EINVAL;
 
 	/* suppress and abort scanning */
+	cfg->scan_suppress_end = jiffies + msecs_to_jiffies(duration);
 	set_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status);
 	brcmf_abort_scanning(cfg);
 
-	return brcmf_btcoex_set_mode(vif, BRCMF_BTCOEX_DISABLED, duration);
+	err = brcmf_btcoex_set_mode(vif, BRCMF_BTCOEX_DISABLED, duration);
+	/* cfg80211 does not stop a session that failed to start. */
+	if (err)
+		clear_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status);
+	return err;
 }
 
 static void brcmf_cfg80211_crit_proto_stop(struct wiphy *wiphy,
@@ -12151,6 +12169,87 @@ static void brcmf_get_key_no_netdev_test(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+static void brcmf_crit_proto_scan_block_test(struct kunit *test)
+{
+	struct cfg80211_sched_scan_request req = {};
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_pub *drvr;
+	struct net_device *ndev;
+	struct brcmf_bus *bus;
+	struct wiphy *wiphy;
+	struct brcmf_if *ifp;
+	unsigned long start;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	ndev = kunit_kzalloc(test, sizeof(*ndev) + sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = wiphy_priv(wiphy);
+	drvr->wiphy = wiphy;
+	drvr->config = cfg;
+	drvr->bus_if = bus;
+	mutex_init(&drvr->proto_block);
+	cfg->pub = drvr;
+	cfg->wiphy = wiphy;
+	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
+	ifp->vif = vif;
+	vif->ifp = ifp;
+	vif->wdev.wiphy = wiphy;
+	drvr->iflist[0] = ifp;
+
+	/* Without btcoex the session fails to start and must not block scans. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_crit_proto_start(wiphy, &vif->wdev,
+							NL80211_CRIT_PROTO_DHCP,
+							5000),
+			-ENODEV);
+	KUNIT_EXPECT_FALSE(test, brcmf_scan_suppressed(cfg));
+
+	KUNIT_ASSERT_EQ(test, brcmf_btcoex_attach(cfg), 0);
+
+	/* A session that nobody stops blocks scans for its duration only. */
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_crit_proto_start(wiphy, &vif->wdev,
+							NL80211_CRIT_PROTO_DHCP,
+							5000),
+			0);
+	KUNIT_EXPECT_FALSE(test, time_before(cfg->scan_suppress_end,
+					     start + msecs_to_jiffies(5000)));
+	KUNIT_EXPECT_FALSE(test, time_after(cfg->scan_suppress_end,
+					    jiffies + msecs_to_jiffies(5000)));
+	cfg->scan_suppress_end = jiffies + 3600 * HZ;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_sched_scan_start(wiphy, ndev, &req),
+			-EAGAIN);
+	cfg->scan_suppress_end = jiffies;
+	/* The request has no match sets, so -EINVAL means it was looked at. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_sched_scan_start(wiphy, ndev, &req),
+			-EINVAL);
+
+	/* A session after an expired one blocks scans again, until its stop. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_crit_proto_start(wiphy, &vif->wdev,
+							NL80211_CRIT_PROTO_DHCP,
+							5000),
+			0);
+	cfg->scan_suppress_end = jiffies + 3600 * HZ;
+	KUNIT_EXPECT_TRUE(test, brcmf_scan_suppressed(cfg));
+	brcmf_cfg80211_crit_proto_stop(wiphy, &vif->wdev);
+	KUNIT_EXPECT_FALSE(test, brcmf_scan_suppressed(cfg));
+
+	brcmf_btcoex_detach(cfg);
+}
+
 static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_rsn_mfp_pmkid_overflow_test),
 	KUNIT_CASE(brcmf_parse_vndr_ies_bounds_test),
@@ -12160,6 +12259,7 @@ static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_owe_akm_rejected_test),
 	KUNIT_CASE(brcmf_alloc_ie_with_ssid_test),
 	KUNIT_CASE(brcmf_get_key_no_netdev_test),
+	KUNIT_CASE(brcmf_crit_proto_scan_block_test),
 	{}
 };
 
