@@ -1595,6 +1595,68 @@ struct VmTier3RenderScratch {
     large_tilemap: Option<PinnedPages>,
 }
 
+/// Minimum idle time since last submit before a VM is eligible for preserved-BO eviction.
+pub(crate) const IDLE_RECLAIM_MS: u64 = 250;
+/// Post-restore quiet window suppressing immediate re-eviction after a VM restores displaced BOs.
+pub(crate) const RESTORE_BACKOFF_MS: u64 = 2000;
+
+/// Whether both the idle window since `last_submit` and any post-restore backoff since
+/// `last_restore` (0 means never restored) have elapsed.
+pub(crate) fn idle_timers_elapsed(
+    now: u64,
+    freq: u64,
+    last_submit: u64,
+    last_restore: u64,
+) -> bool {
+    let idle_ticks = freq.saturating_mul(IDLE_RECLAIM_MS) / 1000;
+    if now.saturating_sub(last_submit) < idle_ticks {
+        return false;
+    }
+    if last_restore != 0 {
+        let backoff_ticks = freq.saturating_mul(RESTORE_BACKOFF_MS) / 1000;
+        if now.saturating_sub(last_restore) < backoff_ticks {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pick the next preserved-BO victim for a remaining scan target of `rem` bytes.
+/// Prefers fresh (non-evicted) mappings over stale ones. Within the preferred tier, picks
+/// the smallest BO whose resident size satisfies `rem`, falling back to the largest
+/// available BO only when no single BO covers `rem`.
+pub(crate) fn pick_victim_by_target<T>(
+    candidates: impl IntoIterator<Item = (bool, u64, T)>,
+    rem: u64,
+) -> Option<T> {
+    let mut best: Option<(bool, u64, T)> = None;
+    for cand in candidates {
+        let take = match &best {
+            None => true,
+            Some((b_fresh, b_bytes, _)) => {
+                let (c_fresh, c_bytes, _) = &cand;
+                if *c_fresh != *b_fresh {
+                    *c_fresh
+                } else {
+                    let c_covers = *c_bytes >= rem;
+                    let b_covers = *b_bytes >= rem;
+                    if c_covers != b_covers {
+                        c_covers
+                    } else if c_covers {
+                        *c_bytes < *b_bytes
+                    } else {
+                        *c_bytes > *b_bytes
+                    }
+                }
+            }
+        };
+        if take {
+            best = Some(cand);
+        }
+    }
+    best.map(|(_, _, item)| item)
+}
+
 /// Submitters take a counted lease before examining a queue. The high bit
 /// closes entry until the VM lock holder has restored every displaced alias.
 /// One atomic modification order covers entry, idle selection and reopening.
@@ -1665,6 +1727,7 @@ pub(crate) struct Vm {
     active_queues: AtomicU32,
     residency: Residency,
     last_submit: AtomicU64,
+    last_restore: AtomicU64,
     ledger: Arc<gem::Ledger>,
     quarantined: AtomicBool,
     asid_fence: AtomicU64,
@@ -1806,6 +1869,7 @@ impl Vm {
                 active_queues: AtomicU32::new(0),
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
+                last_restore: AtomicU64::new(0),
                 ledger: ledger.clone(),
                 quarantined: AtomicBool::new(false),
                 asid_fence: AtomicU64::new(0),
@@ -1925,6 +1989,7 @@ impl Vm {
             if !self.residency.closed() { return Ok(()); }
             let VmInner { pt, mappings, binding, .. } = &mut *inner;
             let asid = binding.asid();
+            let mut restored = false;
             for (&va, m) in mappings.tree.iter_mut() {
                 if !m.evicted { continue; }
                 let bo = m._bo.as_ref().ok_or(EIO)?;
@@ -1946,6 +2011,10 @@ impl Vm {
                 self.tlbi_range_or_dsb(asid, va, m.size);
                 self.ledger.restored.fetch_add(m.size, Ordering::Relaxed);
                 m.evicted = false;
+                restored = true;
+            }
+            if restored {
+                self.last_restore.store(shim::timer_counter().max(1), Ordering::Relaxed);
             }
             self.residency.reopen();
             Ok(())
@@ -2038,14 +2107,19 @@ impl Vm {
         bo_freed.saturating_add(spare_freed)
     }
 
+    /// Timer tick of this VM's most recent GPU submission, 0 if it never submitted.
+    pub(crate) fn last_submit(&self) -> u64 {
+        self.last_submit.load(Ordering::Relaxed)
+    }
+
     fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
         let attached = self.active_queues.load(Ordering::Acquire);
-        // Ignore gaps between adjacent frames or inference submissions.
-        const IDLE_MS: u64 = 250;
-        let elapsed = shim::timer_counter()
-            .saturating_sub(self.last_submit.load(Ordering::Relaxed));
-        elapsed >= shim::timer_freq() * IDLE_MS / 1000
-            && drained(attached)
+        idle_timers_elapsed(
+            shim::timer_counter(),
+            shim::timer_freq(),
+            self.last_submit(),
+            self.last_restore.load(Ordering::Relaxed),
+        ) && drained(attached)
             && (!self.spec.is_classic() || classic_render_drained(
                 &self.classic_render_prep, &self.classic_render_pipe, |st| {
                     st.stamp_slot.in_flight() == 0 && st.fw.is_healthy() && !st.fw.stopped()
@@ -2058,10 +2132,11 @@ impl Vm {
     }
 
     /// Count reclaimable pages on this VM for the OS shrinker without allocating or blocking:
-    /// DONTNEED objects on any healthy VM plus idle private objects on idle VMs.
+    /// DONTNEED objects on any healthy VM plus, if `evict`, idle private objects on idle VMs.
     pub(crate) fn reclaim_idle_count(
         &self,
         min_bytes: usize,
+        evict: bool,
         drained: impl FnOnce(u32) -> bool,
     ) -> u64 {
         if self.is_faulted()
@@ -2071,7 +2146,7 @@ impl Vm {
             return 0;
         }
         let Some(inner) = self.inner.try_lock() else { return 0 };
-        let idle = self.idle_reclaim_eligible(drained);
+        let idle = evict && self.idle_reclaim_eligible(drained);
         let mut seen = [0usize; 64];
         let mut seen_n = 0usize;
         let mut bytes = (inner.pt.spare_pages() as u64).saturating_mul(PAGE_SIZE as u64);
@@ -2128,19 +2203,20 @@ impl Vm {
         let mut displaced = false;
 
         for _ in 0..MAX_VICTIMS_PER_VM {
-            if bo_freed.saturating_add(spare_freed) >= target {
+            let rem = target.saturating_sub(bo_freed.saturating_add(spare_freed));
+            if rem == 0 {
                 break;
             }
             // Prefer a fresh victim over retrying one whose SG lease was busy.
             // Aliases can be partially restored or rebound between scans.
-            let Some((_, bo)) = mappings.tree.iter().filter_map(|(_, m)| {
+            let Some(bo) = pick_victim_by_target(mappings.tree.iter().filter_map(|(_, m)| {
                 let bo = m._bo.as_ref()?;
                 let ptr = core::ptr::from_ref(&**bo) as usize;
                 (bo.size() >= min_bytes
                     && bo.reclaimable(self.uid)
                     && !skipped[..skipped_n].contains(&ptr))
-                    .then_some((!m.evicted, bo))
-            }).max_by_key(|(fresh, bo)| (*fresh, bo.size())) else {
+                    .then_some((!m.evicted, bo.resident_bytes(), bo))
+            }), rem) else {
                 break;
             };
             let bo = bo.clone();

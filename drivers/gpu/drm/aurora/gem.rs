@@ -99,8 +99,6 @@ pub(crate) const LARGE_BO_BYTES: usize = 1 << 20;
 pub(crate) const SHRINK_BO_BYTES: usize = 256 << 10;
 /// Limit direct reclaim for bulk allocations and their eventual restores.
 const BOUNDED_RECLAIM_BYTES: usize = 256 << 20;
-/// Rate-limit walks of other clients during allocation bursts.
-const SCAN_INTERVAL_NS: u64 = 100_000_000;
 /// Minimum physical `MemAvailable` fraction of `Ledger::reserve()` (`RAM / 512`)
 /// required before swap headroom may be credited to pageable GPU allocations.
 const SWAP_PHYSICAL_FLOOR_DIV: u64 = 16;
@@ -254,7 +252,6 @@ pub(crate) struct Ledger {
     held: AtomicU64,
     pub(crate) reclaimed: AtomicU64,
     pub(crate) restored: AtomicU64,
-    next_scan: AtomicU64,
     /// User objects (stock `user_unreclaimable`).
     user: AtomicU64,
     /// DMA-pinned user objects (`GEM_USERPTR`, VM metadata) whose pages may still sit on
@@ -279,7 +276,6 @@ impl Ledger {
             held: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
             restored: AtomicU64::new(0),
-            next_scan: AtomicU64::new(0),
             user: AtomicU64::new(0),
             user_pinned: AtomicU64::new(0),
             kernel: AtomicU64::new(0),
@@ -454,21 +450,6 @@ impl Ledger {
         self.capacity == 0 || bytes < LARGE_BO_BYTES as u64
             || self.device_used().saturating_add(bytes) <= self.client_limit
             || bytes.saturating_add(self.reserve()) <= available()
-    }
-
-    /// Half of RAM is a pressure signal, not a refusal for pageable buffers.
-    /// Coalesce scans during bursts of small allocations.
-    pub(crate) fn scan_target(&self, incoming: u64) -> u64 {
-        let excess = self.device_used().saturating_add(incoming).saturating_sub(self.client_limit);
-        if excess == 0 || self.capacity == 0 || self.held.load(Ordering::Relaxed) == 0 {
-            return 0;
-        }
-        let next = self.next_scan.load(Ordering::Relaxed);
-        let now = shim::timer_ns();
-        if now < next || self.next_scan.compare_exchange(
-            next, now.saturating_add(SCAN_INTERVAL_NS), Ordering::Relaxed, Ordering::Relaxed,
-        ).is_err() { return 0; }
-        excess
     }
 
     fn fixed_used(&self) -> u64 {
@@ -921,6 +902,20 @@ impl AuroraGemData {
         self.reservation.resident.load(Ordering::Relaxed)
     }
 
+    /// Shmem bytes that binding this BO would newly populate: 0 for userptr BOs, imported
+    /// dma-bufs, purged BOs and resident ones.
+    pub(crate) fn net_unpopulated_bytes(&self) -> u64 {
+        if self.userptr.is_some() || self.is_purged() {
+            return 0;
+        }
+        match self.reservation.charge {
+            Charge::Private(_) | Charge::User => {
+                (self.size_bytes as u64).saturating_sub(self.resident_bytes())
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn purge_candidate(&self, uid: u64) -> bool {
         self.reclaimable(uid)
             && self.reservation.advised_dontneed.load(Ordering::Acquire)
@@ -1050,18 +1045,15 @@ pub(crate) unsafe fn release_idle(bo: &AuroraBo) -> u64 {
     if released { bytes } else { 0 }
 }
 
-/// Run opportunistic idle reclaim and check physical + swap-backed admission for a
-/// VM-private shmem object of `bytes`. When the initial check still has a shortfall
-/// and resident private backing exists on the device, run an unthrottled shortfall
-/// reclaim (`DONTNEED` purge + idle-VM eviction) and re-check once before refusing.
+/// Check physical + swap-backed admission for a VM-private shmem object of `bytes`. When
+/// memory is short and resident private backing exists on the device, reclaim the shortfall
+/// (`DONTNEED` purge + idle-VM eviction) and re-check once before refusing.
 pub(crate) fn admit_private_with_reclaim(
     ledger: &Ledger,
     bytes: u64,
     mut headroom: impl FnMut() -> MemHeadroom,
-    opportunistic_reclaim: impl FnOnce(),
     shortfall_reclaim: impl FnOnce(PrivateAdmission),
 ) -> Result<PrivateAdmission> {
-    opportunistic_reclaim();
     let mut adm = ledger.private_admission(bytes, &mut headroom);
     if adm.shortfall > 0 && ledger.held_bytes() != 0 {
         shortfall_reclaim(adm);
@@ -1641,13 +1633,11 @@ mod admission_tests {
             swap_free: 4000 * MIB,
             evictable_anon: 200 * MIB, // effective = 200 MiB, need(16 MiB) = 249.4 MiB
         });
-        let opp_calls = Cell::new(0u32);
         let sf_calls = Cell::new(0u32);
         let adm = admit_private_with_reclaim(
             &ledger,
             16 * MIB,
             || state.get(),
-            || opp_calls.set(opp_calls.get() + 1),
             |initial| {
                 sf_calls.set(sf_calls.get() + 1);
                 // Non-bulk idle target uses min(excess, shortfall * 2).
@@ -1668,7 +1658,6 @@ mod admission_tests {
             },
         )
         .unwrap();
-        assert_eq!(opp_calls.get(), 1);
         assert_eq!(sf_calls.get(), 1);
         assert_eq!(adm.shortfall, 0);
         assert_eq!(ledger.refused_count(), 0);
@@ -1686,7 +1675,6 @@ mod admission_tests {
             &ledger,
             256 * MIB,
             || bulk_state.get(),
-            || {},
             |initial| {
                 let want_idle = initial.idle_target_after_purge(0);
                 assert_eq!(want_idle, initial.shortfall * SWAP_CREDIT_DIV);
@@ -1721,7 +1709,6 @@ mod admission_tests {
                 swap_free: 0,
                 evictable_anon: 2000 * MIB,
             },
-            || {},
             |_| {},
         );
         assert_eq!(err, Err(ENOMEM));
@@ -1739,7 +1726,6 @@ mod admission_tests {
                 swap_free: 0,
                 evictable_anon: 2000 * MIB,
             },
-            || {},
             |_| skipped.set(false),
         );
         assert_eq!(err, Err(ENOMEM));

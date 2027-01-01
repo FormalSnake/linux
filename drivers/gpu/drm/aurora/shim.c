@@ -265,6 +265,7 @@ int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 int aurora_shim_display_prepare(struct device *dev, const char *compat);
 u64 aurora_shim_sys_ram_bytes(void);
 u64 aurora_shim_available_bytes(void);
+u64 aurora_shim_swap_free_bytes(void);
 void aurora_shim_mem_headroom(u64 *avail_out, u64 *swap_free_out,
 			      u64 *evictable_anon_out);
 u64 aurora_shim_timer_freq(void);
@@ -3509,11 +3510,16 @@ u64 aurora_shim_available_bytes(void)
 	return (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
 }
 
+u64 aurora_shim_swap_free_bytes(void)
+{
+	return (u64)max_t(long, 0, get_nr_swap_pages()) << PAGE_SHIFT;
+}
+
 void aurora_shim_mem_headroom(u64 *avail_out, u64 *swap_free_out,
 			      u64 *evictable_anon_out)
 {
 	u64 avail = (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
-	u64 swap_free = (u64)max_t(long, 0, get_nr_swap_pages()) << PAGE_SHIFT;
+	u64 swap_free = aurora_shim_swap_free_bytes();
 	u64 anon_pages = (u64)global_node_page_state(NR_ACTIVE_ANON) +
 			 (u64)global_node_page_state(NR_INACTIVE_ANON);
 

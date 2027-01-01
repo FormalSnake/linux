@@ -252,15 +252,41 @@ fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -
     count == attached
 }
 
-/// Calls `free` on each item, with the bytes still wanted, until `target` bytes are freed.
-/// Returns the bytes freed.
-fn free_from<T>(
-    items: impl Iterator<Item = T>,
+/// Calls `free` on each item in ascending `key` order (oldest idle first) without allocating,
+/// passing the bytes still wanted, until `target` bytes are freed. Returns the bytes freed.
+fn free_from_oldest<T>(
+    items: &[T],
     target: u64,
-    mut free: impl FnMut(T, u64) -> u64,
+    key: impl Fn(&T) -> u64,
+    mut free: impl FnMut(&T, u64) -> u64,
 ) -> u64 {
+    if target == 0 || items.is_empty() {
+        return 0;
+    }
+    const BITSET_WORDS: usize = (MAX_DEVICE_VMS as usize).div_ceil(64);
+    let mut visited = [0u64; BITSET_WORDS];
+    let limit = items.len().min(BITSET_WORDS * 64);
     let mut freed = 0u64;
-    for item in items {
+
+    for _ in 0..limit {
+        if freed >= target {
+            return freed;
+        }
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, item) in items[..limit].iter().enumerate() {
+            if visited[idx / 64] & (1u64 << (idx % 64)) != 0 {
+                continue;
+            }
+            let k = key(item);
+            if best.is_none_or(|(_, best_k)| k < best_k) {
+                best = Some((idx, k));
+            }
+        }
+        let Some((idx, _)) = best else { break };
+        visited[idx / 64] |= 1u64 << (idx % 64);
+        freed = freed.saturating_add(free(&items[idx], target - freed));
+    }
+    for item in items.get(limit..).unwrap_or(&[]) {
         if freed >= target {
             break;
         }
@@ -290,7 +316,8 @@ fn take_retired_timestamps(fw: &Firmware, vms: &[(Arc<Vm>, Queues)]) -> TsDropLi
 
 /// Frees GPU memory in two stages: first objects userspace advised `DONTNEED` on any VM up to
 /// `purge_target`, then (if still short) idle objects of idle VMs other than `requester` up to
-/// `idle_after_purge(purged)`. Returns `(total_freed, target_met)`.
+/// `idle_after_purge(purged)`, each from the VM that is idle longest. Returns
+/// `(total_freed, target_met)`.
 /// Direct reclaim gets here with any lock held, so this only tries the locks it needs and drops
 /// no reference to a VM, a queue or an object. `release` gets the retired timestamp mappings
 /// before the second pass, and must leave them to a work item if it runs in reclaim.
@@ -302,7 +329,8 @@ fn reclaim_vms_split(
     idle_after_purge: impl FnOnce(u64) -> u64,
     release: impl FnOnce(TsDropList),
 ) -> (u64, bool) {
-    let purged = free_from(vms.iter(), purge_target, |(vm, _), want| {
+    let last_submit = |(vm, _): &(Arc<Vm>, Queues)| vm.last_submit();
+    let purged = free_from_oldest(vms, purge_target, last_submit, |(vm, _), want| {
         vm.purge_advised_pages(want)
     });
     if purged >= purge_target {
@@ -313,10 +341,10 @@ fn reclaim_vms_split(
         return (purged, true);
     }
     release(take_retired_timestamps(fw, vms));
-    let others = vms
-        .iter()
-        .filter(|(vm, _)| requester.is_none_or(|own| !Arc::ptr_eq(own, vm)));
-    let evicted = free_from(others, idle_target, |(vm, queues), want| {
+    let evicted = free_from_oldest(vms, idle_target, last_submit, |(vm, queues), want| {
+        if requester.is_some_and(|own| Arc::ptr_eq(own, vm)) {
+            return 0;
+        }
         vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| {
             queues_drained(fw, vm, queues, attached)
         })
@@ -324,24 +352,27 @@ fn reclaim_vms_split(
     (purged.saturating_add(evicted), evicted >= idle_target)
 }
 
-/// Frees up to `target` bytes of GPU memory and returns the bytes freed: first objects userspace
-/// advised `DONTNEED`, on any VM, then idle objects of the idle VMs other than `requester`.
-fn reclaim_vms(
-    fw: &Firmware,
-    vms: &[(Arc<Vm>, Queues)],
-    requester: Option<&Arc<Vm>>,
-    target: u64,
-    release: impl FnOnce(TsDropList),
+/// Bytes a `VM_BIND` batch would newly populate. Each BO counts once, however many ops map it,
+/// so a batch cannot ask for more than its file has already been charged for.
+fn vm_bind_unpopulated_bytes(
+    ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
 ) -> u64 {
-    reclaim_vms_split(
-        fw,
-        vms,
-        requester,
-        target,
-        |purged| target.saturating_sub(purged),
-        release,
-    )
-    .0
+    let mut total = 0u64;
+    for (i, (_, bo_opt)) in ops.iter().enumerate() {
+        let Some(bo) = bo_opt.as_ref() else { continue };
+        let missing = bo.net_unpopulated_bytes();
+        if missing == 0 {
+            continue;
+        }
+        let ptr = core::ptr::from_ref(&**bo);
+        let seen = ops[..i].iter().any(|(_, prev)| {
+            prev.as_ref().is_some_and(|p| core::ptr::eq(&**p, ptr))
+        });
+        if !seen {
+            total = total.saturating_add(missing);
+        }
+    }
+    total
 }
 
 /// Frees the render pool of the first of `vms` that has submitted nothing for `idle`, or tells
@@ -432,10 +463,12 @@ impl IdleShrinker {
         let Some(list) = owner.candidates.try_lock() else {
             return 0;
         };
+        let evict = crate::shim::swap_free_bytes() != 0;
         let mut pages = 0u64;
         for (vm, queues) in list.iter() {
             pages = pages.saturating_add(vm.reclaim_idle_count(
                 gem::SHRINK_BO_BYTES,
+                evict,
                 |attached| queues_drained(&owner.fw, vm, queues, attached),
             ));
         }
@@ -471,7 +504,17 @@ impl IdleShrinker {
             let Some(list) = owner.candidates.try_lock() else {
                 return SHRINK_STOP;
             };
-            reclaim_vms(&owner.fw, &list, None, target, |retired| owner.reaper.defer(retired))
+            /* Evicted pages only leave RAM through swap. */
+            let evict = crate::shim::swap_free_bytes() != 0;
+            reclaim_vms_split(
+                &owner.fw,
+                &list,
+                None,
+                target,
+                |purged| if evict { target.saturating_sub(purged) } else { 0 },
+                |retired| owner.reaper.defer(retired),
+            )
+            .0
         };
         if total_freed < target {
             owner.fw.request_pressure_shrink();
@@ -532,23 +575,15 @@ impl IdleVms {
         snapshot
     }
 
-    fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
-        if reg.ledger.pressed() {
-            reg.fw.request_pressure_shrink();
-        }
-        let target = reg.ledger.scan_target(incoming);
-        if target == 0 {
-            return;
-        }
-        let snapshot = self.snapshot_candidates();
-        if reclaim_vms(&reg.fw, &snapshot, requester, target, drop) < target {
-            reg.fw.request_pressure_shrink();
-        }
+    /// Make room for `bytes` that are about to be populated, if memory is short of them.
+    fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, bytes: u64) {
+        let adm = reg.ledger.private_admission(bytes, crate::shim::mem_headroom);
+        self.reclaim_shortfall(reg, requester, adm);
     }
 
-    /// Unthrottled fallback reclaim run once before rejecting a VM-private allocation for
-    /// insufficient headroom. First purges `DONTNEED` buffers up to `adm.shortfall` (freeing
-    /// RAM 1:1), then evicts idle VMs up to `adm.idle_target_after_purge(purged)`.
+    /// Reclaim once for an allocation that memory is short of. First purges `DONTNEED` buffers
+    /// up to `adm.shortfall` (freeing RAM 1:1), then evicts idle VMs up to
+    /// `adm.idle_target_after_purge(purged)`.
     fn reclaim_shortfall(
         &self,
         reg: &AuroraRegData<'_>,
@@ -993,15 +1028,10 @@ impl AuroraFile {
             let mut ops: [(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>); STACK_OPS] =
                 core::array::from_fn(|i| (raw[i], None));
             let ops = ops.get_mut(..n).ok_or(EINVAL)?;
-            let mut unresident = 0u64;
             for (op, bo) in ops.iter_mut() {
                 *bo = Self::bind_op_bo(file, &vm, op)?;
-                if let Some(ref b) = bo {
-                    if b.resident_bytes() == 0 {
-                        unresident = unresident.saturating_add(b.size() as u64);
-                    }
-                }
             }
+            let unresident = vm_bind_unpopulated_bytes(ops);
             if unresident != 0 && reg.ledger.capacity != 0 {
                 reg.idle.reclaim(reg, Some(&vm), unresident);
             }
@@ -1024,16 +1054,11 @@ impl AuroraFile {
 
         let mut ops: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)> =
             KVec::with_capacity(n, GFP_KERNEL)?;
-        let mut unresident = 0u64;
         for op in raw_ops {
             let bo_opt = Self::bind_op_bo(file, &vm, &op)?;
-            if let Some(ref b) = bo_opt {
-                if b.resident_bytes() == 0 {
-                    unresident = unresident.saturating_add(b.size() as u64);
-                }
-            }
             ops.push((op, bo_opt), GFP_KERNEL)?;
         }
+        let unresident = vm_bind_unpopulated_bytes(&ops);
         if unresident != 0 && reg.ledger.capacity != 0 {
             reg.idle.reclaim(reg, Some(&vm), unresident);
         }
@@ -1112,22 +1137,19 @@ impl AuroraFile {
             &reg.ledger,
             &file.inner().mem,
             |aligned_size| {
-                // The new shmem object is committed but has no pages yet. Give other VMs
-                // a chance to shed backing before sampling physical + swap headroom, and
-                // run one unthrottled shortfall reclaim before refusing with ENOMEM.
+                // The new shmem object is committed but has no pages yet. Evict from other
+                // VMs only if physical + swap headroom is short of it.
                 gem::admit_private_with_reclaim(
                     &reg.ledger,
                     aligned_size,
                     crate::shim::mem_headroom,
-                    || reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size),
                     |adm| reg.idle.reclaim_shortfall(reg, vm_opt.as_ref(), adm),
                 )
             },
         )?;
         let aligned_size = bo.size() as u64;
         if private_uid.is_none() && bind_on_create {
-            // Fixed charges already contribute to device_used().
-            reg.idle.reclaim(reg, vm_opt.as_ref(), 0);
+            reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size);
         }
 
         if bind_on_create {
@@ -1206,14 +1228,13 @@ impl AuroraFile {
         };
 
         /* Charge the memory reservation before triggering idle-VM reclaim so oversized
-         * or over-limit requests cannot evict other clients before failing with ENOMEM.
-         * Passing incoming=0 matches gem_create(): ledger.user already includes args.size. */
+         * or over-limit requests cannot evict other clients before failing with ENOMEM. */
         let (size_usize, reservation) = gem::admit_userptr_and_reclaim(
             args.userptr,
             args.size,
             &reg.ledger,
             &file.inner().mem,
-            || reg.idle.reclaim(reg, vm_opt.as_ref(), 0),
+            || reg.idle.reclaim(reg, vm_opt.as_ref(), args.size),
         )?;
         let bo = gem::create_userptr_bo(
             dev,
@@ -1500,8 +1521,12 @@ mod tests {
     #[test]
     fn test_free_from_reaches_every_item() {
         // One byte from each: no item is out of reach, and none is asked once the target is met.
+        let mut items = KVec::with_capacity(MAX_DEVICE_VMS as usize, GFP_KERNEL).unwrap();
+        for i in 0..MAX_DEVICE_VMS {
+            items.push(i, GFP_KERNEL).unwrap();
+        }
         let mut asked = 0u64;
-        let freed = free_from(0..MAX_DEVICE_VMS, 500, |i, want| {
+        let freed = free_from_oldest(&items, 500, |&i| u64::from(i), |&i, want| {
             assert_eq!(want, 500 - u64::from(i));
             asked += 1;
             1
@@ -1510,9 +1535,91 @@ mod tests {
 
         // Items with nothing to give do not end the walk; an item may free more than asked.
         let gives = [0u64, 3, 0, 9, 1];
-        assert_eq!(free_from(gives.iter(), 10, |give, _| *give), 12);
-        assert_eq!(free_from(gives.iter(), 100, |give, _| *give), 13);
-        assert_eq!(free_from(gives.iter(), 0, |_, _| 1), 0);
+        assert_eq!(free_from_oldest(&gives, 10, |_| 0, |give, _| *give), 12);
+        assert_eq!(free_from_oldest(&gives, 100, |_| 0, |give, _| *give), 13);
+        assert_eq!(free_from_oldest(&gives, 0, |_| 0, |_, _| 1), 0);
+    }
+
+    #[test]
+    fn test_oldest_idle_vm_first_ordering() {
+        // Out-of-order VMs (id, last_submit, bytes): must visit ascending by last_submit.
+        let vms = [(1u32, 500u64, 10u64), (2, 100, 10), (3, 300, 10), (4, 200, 10)];
+        let mut order = [0u32; 4];
+        let mut n = 0usize;
+        let freed = free_from_oldest(
+            &vms,
+            25,
+            |&(_, ts, _)| ts,
+            |&(id, _, sz), _| {
+                order[n] = id;
+                n += 1;
+                sz
+            },
+        );
+        assert_eq!(freed, 30);
+        assert_eq!(n, 3);
+        // Oldest three: id=2 (ts=100), id=4 (ts=200), id=3 (ts=300); id=1 (ts=500) untouched.
+        assert_eq!(&order[..3], &[2, 4, 3]);
+    }
+
+    #[test]
+    fn test_victim_selection_smallest_covering_before_largest() {
+        const MIB: u64 = 1 << 20;
+        let bos = [
+            (true, 2048 * MIB, "2GiB"),
+            (true, 64 * MIB, "64MiB"),
+            (true, 8 * MIB, "8MiB"),
+            (true, 1 * MIB, "1MiB"),
+        ];
+
+        // 4 MiB scan picks 8 MiB (smallest >= 4 MiB), NOT 2 GiB!
+        assert_eq!(crate::vm::pick_victim_by_target(bos, 4 * MIB), Some("8MiB"));
+        // Exact match 64 MiB picks 64 MiB.
+        assert_eq!(crate::vm::pick_victim_by_target(bos, 64 * MIB), Some("64MiB"));
+        // Target exceeding every single BO (4 GiB) falls back to largest (2 GiB).
+        assert_eq!(crate::vm::pick_victim_by_target(bos, 4096 * MIB), Some("2GiB"));
+
+        // Fresh mappings still take priority over stale (already-evicted) aliases.
+        let mixed = [
+            (false, 8 * MIB, "stale-8MiB"),
+            (true, 64 * MIB, "fresh-64MiB"),
+        ];
+        assert_eq!(crate::vm::pick_victim_by_target(mixed, 4 * MIB), Some("fresh-64MiB"));
+    }
+
+    #[test]
+    fn test_restore_backoff_suppresses_immediate_re_eviction() {
+        let freq = 24_000_000u64; // 24 MHz Apple Silicon arch timer
+        let idle_ticks = freq * crate::vm::IDLE_RECLAIM_MS / 1000;
+        let backoff_ticks = freq * crate::vm::RESTORE_BACKOFF_MS / 1000;
+        let submit_at = 10 * freq;
+
+        // Never restored (last_restore == 0): eligible once 250 ms idle has passed.
+        assert!(!crate::vm::idle_timers_elapsed(submit_at + idle_ticks - 1, freq, submit_at, 0));
+        assert!(crate::vm::idle_timers_elapsed(submit_at + idle_ticks, freq, submit_at, 0));
+
+        // Restored at t = submit_at: even after 250 ms (and 1999 ms), backoff suppresses eviction.
+        let restore_at = submit_at;
+        assert!(!crate::vm::idle_timers_elapsed(
+            submit_at + idle_ticks,
+            freq,
+            submit_at,
+            restore_at,
+        ));
+        assert!(!crate::vm::idle_timers_elapsed(
+            restore_at + backoff_ticks - 1,
+            freq,
+            submit_at,
+            restore_at,
+        ));
+
+        // Once the 2 s restore backoff expires, idle reclaim is allowed again.
+        assert!(crate::vm::idle_timers_elapsed(
+            restore_at + backoff_ticks,
+            freq,
+            submit_at,
+            restore_at,
+        ));
     }
 
     #[test]
