@@ -1259,6 +1259,7 @@ static struct kunit_suite macsmc_hwmon_test_suite = {
  */
 #define FAN_TEST_F1350	0x44a8c000	/* 1350.0f */
 #define FAN_TEST_F2500	0x451c4000	/* 2500.0f */
+#define FAN_TEST_F2678	0x45276000	/* 2678.0f: 300 permille of the range */
 #define FAN_TEST_F3000	0x453b8000	/* 3000.0f */
 #define FAN_TEST_F5777	0x45b48800	/* 5777.0f */
 #define FAN_TEST_T60	0x42700000	/* 60.0f */
@@ -1307,6 +1308,18 @@ struct macsmc_fan_test {
 	struct macsmc_hwmon_sensor temps[2];
 	u32 temp[2];
 	bool temp_fails;
+	/* Its fan stays in system mode until this thermal core call is through. */
+	struct fan_test_thermal *held_for;
+};
+
+struct fan_test_thermal {
+	struct work_struct work;
+	struct macsmc_hwmon *hwmon;
+	int fan;
+	unsigned long state;
+	int ret;
+	bool queued;
+	struct completion done;
 };
 
 static int fan_test_index(smc_key key)
@@ -1350,6 +1363,15 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	switch (key & 0xff00ffff) {
 	case __SMC_KEY('F', 0, 'M', 'd'):
 		t->mode_reads++;
+		if (t->held_for && i == t->held_for->fan &&
+		    !completion_done(&t->held_for->done)) {
+			if (t->ftst && !t->held_for->queued) {
+				t->held_for->queued = true;
+				queue_work(system_dfl_wq, &t->held_for->work);
+			}
+			value = MACSMC_FAN_MODE_SYSTEM;
+			break;
+		}
 		if (t->auto_settling[i]) {
 			if (t->auto_settle[i] < INT_MAX && --t->auto_settle[i] <= 0) {
 				t->auto_settling[i] = false;
@@ -1508,6 +1530,7 @@ static int macsmc_fan_test_init(struct kunit *test)
 	t->hwmon.fan.count = 2;
 	t->hwmon.fan.unlock_key = SMC_KEY(Ftst);
 	t->hwmon.fan.unlock_readable = true;
+	mutex_init(&t->hwmon.fan.mode_lock);
 	mutex_init(&t->hwmon.fan.lock);
 	mutex_init(&t->hwmon.die_lock);
 	spin_lock_init(&t->hwmon.cache_lock);
@@ -1893,6 +1916,7 @@ static void macsmc_fan_test_not_manual(struct kunit *test)
 
 	/* Nor does the guard's path ask for it directly without an unlock key. */
 	fan_test_direct(test);
+	guard(mutex)(&t->hwmon.fan.mode_lock);
 	scoped_guard(mutex, &t->hwmon.fan.lock)
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_manual(&t->hwmon, &t->fans[0], true),
 				-EOPNOTSUPP);
@@ -4781,6 +4805,91 @@ static void macsmc_fan_test_auto_refused_unlocks(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+#if IS_ENABLED(CONFIG_THERMAL)
+static void fan_test_thermal_work(struct work_struct *work)
+{
+	struct fan_test_thermal *th = container_of(work, struct fan_test_thermal, work);
+	struct thermal_cooling_device cdev = { .devdata = th->hwmon };
+
+	th->ret = macsmc_fan_set_state(&cdev, 3);
+	if (!th->ret)
+		th->ret = macsmc_fan_get_state(&cdev, &th->state);
+	complete(&th->done);
+}
+
+/* Keep @fan in system mode until a worker has raised the cooling state to 3. */
+static struct fan_test_thermal *fan_test_hold(struct kunit *test, int fan)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct fan_test_thermal *th = kunit_kzalloc(test, sizeof(*th), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, th);
+	th->hwmon = &t->hwmon;
+	th->fan = fan;
+	INIT_WORK(&th->work, fan_test_thermal_work);
+	init_completion(&th->done);
+	t->held_for = th;
+	/* The worker schedules the watch, but the SMC model only answers the test. */
+	disable_delayed_work_sync(&t->hwmon.fan.watch);
+	return th;
+}
+
+static void fan_test_hold_end(struct kunit *test, struct fan_test_thermal *th)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	flush_work(&th->work);
+	t->held_for = NULL;
+	KUNIT_EXPECT_TRUE(test, th->queued);
+	KUNIT_EXPECT_EQ(test, th->ret, 0);
+	KUNIT_EXPECT_EQ(test, th->state, 3);
+}
+
+/* A fan that is slow to leave system mode must not hold up the thermal core. */
+static void macsmc_fan_test_wait_unlocked(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct fan_test_thermal *th = fan_test_hold(test, 0);
+
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	fan_test_hold_end(test, th);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F2500);
+}
+
+/* A demand that rises during the wait counts for the fan that waits. */
+static void macsmc_fan_test_wait_rise_self(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct fan_test_thermal *th = fan_test_hold(test, 0);
+
+	fan_test_enable_controllable(t);
+	fan_test_guard(t);
+	t->hwmon.fan.cooling_state = 1;
+	/* Only this fan, so that no later wait can correct it. */
+	t->fans[1].manual_control = false;
+	fan_test_watch(t);
+	fan_test_hold_end(test, th);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F2678);
+}
+
+/* It also reaches a fan that already runs while another one waits. */
+static void macsmc_fan_test_wait_rise_sibling(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct fan_test_thermal *th = fan_test_hold(test, 1);
+
+	fan_test_enable_controllable(t);
+	fan_test_guard(t);
+	t->hwmon.fan.cooling_state = 1;
+	fan_test_watch(t);
+	fan_test_hold_end(test, th);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F2678);
+	KUNIT_EXPECT_EQ(test, t->target[1], FAN_TEST_F2678);
+}
+#endif
+
 static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_cache_write_and_guard),
 	KUNIT_CASE(macsmc_fan_test_guard_hold_no_stale_release),
@@ -4844,6 +4953,9 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_watch_retries),
 	KUNIT_CASE(macsmc_fan_test_watch_kernel),
 #if IS_ENABLED(CONFIG_THERMAL)
+	KUNIT_CASE(macsmc_fan_test_wait_unlocked),
+	KUNIT_CASE(macsmc_fan_test_wait_rise_self),
+	KUNIT_CASE(macsmc_fan_test_wait_rise_sibling),
 	KUNIT_CASE(macsmc_fan_test_cooling_trips),
 	KUNIT_CASE(macsmc_fan_test_cooling_profiles),
 	KUNIT_CASE(macsmc_fan_test_zone_disable),

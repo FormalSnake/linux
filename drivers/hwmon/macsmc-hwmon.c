@@ -177,6 +177,8 @@ struct macsmc_hwmon_fan {
 	/* The kernel's demand (permille) as of ramp_jiffies; it falls from there. */
 	unsigned int ramp_permille;
 	unsigned long ramp_jiffies;
+	/* The demand behind the target the kernel set last. */
+	unsigned int set_permille;
 };
 
 struct macsmc_hwmon_sensors {
@@ -218,7 +220,12 @@ struct macsmc_hwmon_fans {
 	struct hwmon_channel_info channel_info;
 	struct macsmc_hwmon_fan *fans;
 	u32 count;
-	/* Serialises manual fan control and its unlock. */
+	/*
+	 * Serialises changes of a fan's mode and its unlock, which can wait
+	 * many seconds for the firmware. Taken before lock.
+	 */
+	struct mutex mode_lock;
+	/* Protects the fan state. Not held while waiting for the firmware. */
 	struct mutex lock;
 	/*
 	 * Firmware that keeps its fans in system mode releases them to the
@@ -768,6 +775,24 @@ static bool macsmc_hwmon_fans_active(struct macsmc_hwmon *hwmon)
 	return false;
 }
 
+static void macsmc_hwmon_fans_raise(struct macsmc_hwmon *hwmon);
+
+/*
+ * Wait before the next look at a mode change. The thermal core needs the fan
+ * state meanwhile, and mode_lock keeps other mode changes out. It keeps the
+ * watch out as well, so a demand that rises here has to reach the fans that
+ * already run from here.
+ */
+static void macsmc_hwmon_fan_mode_wait(struct macsmc_hwmon *hwmon)
+{
+	lockdep_assert_held(&hwmon->fan.mode_lock);
+
+	mutex_unlock(&hwmon->fan.lock);
+	msleep(MACSMC_FAN_MODE_POLL_MS);
+	mutex_lock(&hwmon->fan.lock);
+	macsmc_hwmon_fans_raise(hwmon);
+}
+
 /* Clear the unlock and verify firmware ownership before forgetting failed AUTO. */
 static int macsmc_hwmon_fans_relock(struct macsmc_hwmon *hwmon)
 {
@@ -796,7 +821,7 @@ static int macsmc_hwmon_fans_relock(struct macsmc_hwmon *hwmon)
 					 val);
 				return -ETIMEDOUT;
 			}
-			msleep(MACSMC_FAN_MODE_POLL_MS);
+			macsmc_hwmon_fan_mode_wait(hwmon);
 		}
 	}
 
@@ -818,7 +843,7 @@ static int macsmc_hwmon_fans_relock(struct macsmc_hwmon *hwmon)
 					 fan->label, val);
 				return -ETIMEDOUT;
 			}
-			msleep(MACSMC_FAN_MODE_POLL_MS);
+			macsmc_hwmon_fan_mode_wait(hwmon);
 		}
 	}
 
@@ -905,14 +930,14 @@ static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 				return refused;
 			if (time_after(jiffies, timeout))
 				return -EBUSY;
-			msleep(MACSMC_FAN_MODE_POLL_MS);
+			macsmc_hwmon_fan_mode_wait(hwmon);
 		}
 	}
 	macsmc_hwmon_fan_released(hwmon, fan);
 	return 0;
 }
 
-/* Return a fan to firmware control. Called with the fan lock held. */
+/* Return a fan to firmware control. Called with both fan locks held. */
 static int macsmc_hwmon_fan_auto(struct macsmc_hwmon *hwmon,
 				 struct macsmc_hwmon_fan *fan)
 {
@@ -950,7 +975,7 @@ static long macsmc_hwmon_fan_read_floor(struct macsmc_hwmon *hwmon,
  * mode can follow the accepted request with a delay, so manual mode counts only
  * once it is read back. On any error the fan is ours and the caller must undo
  * the request; the watch keeps looking for a late effect.
- * Called with the fan lock held.
+ * Called with both fan locks held.
  */
 static int macsmc_hwmon_fan_manual_direct(struct macsmc_hwmon *hwmon,
 					  struct macsmc_hwmon_fan *fan)
@@ -977,7 +1002,7 @@ static int macsmc_hwmon_fan_manual_direct(struct macsmc_hwmon *hwmon,
 		if (time_after(jiffies, timeout))
 			ret = -ETIMEDOUT;
 		else
-			msleep(MACSMC_FAN_MODE_POLL_MS);
+			macsmc_hwmon_fan_mode_wait(hwmon);
 	}
 
 	fan->late_until = jiffies + msecs_to_jiffies(MACSMC_FAN_LATE_MS);
@@ -989,7 +1014,7 @@ static int macsmc_hwmon_fan_manual_direct(struct macsmc_hwmon *hwmon,
  * Put a fan in manual mode. Firmware with an unlock key refuses that in system
  * mode until the key is set; it then leaves system mode and accepts the request.
  * Firmware without one is asked directly, if @direct allows it.
- * Called with the fan lock held.
+ * Called with both fan locks held.
  */
 static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
 				   struct macsmc_hwmon_fan *fan, bool direct)
@@ -1075,7 +1100,7 @@ static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
 				ret = -ETIMEDOUT;
 			return ret;
 		}
-		msleep(MACSMC_FAN_MODE_POLL_MS);
+		macsmc_hwmon_fan_mode_wait(hwmon);
 	}
 
 set_manual:
@@ -1249,7 +1274,7 @@ static bool macsmc_hwmon_fan_held(struct macsmc_hwmon *hwmon, struct macsmc_hwmo
 	       mode == MACSMC_FAN_MODE_MANUAL;
 }
 
-/* One fan to its maximum for the guard. Called with the fan lock held. */
+/* One fan to its maximum for the guard. Called with both fan locks held. */
 static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
 				      struct macsmc_hwmon_fan *fan)
 {
@@ -1489,6 +1514,52 @@ static bool macsmc_hwmon_fan_ramping(const struct macsmc_hwmon *hwmon,
 	return fan->kernel && (!wanted || fan->ramp_permille > wanted);
 }
 
+static int macsmc_hwmon_fan_read_range(struct macsmc_hwmon *hwmon,
+				       struct macsmc_hwmon_fan *fan, long *min, long *max)
+{
+	int ret;
+
+	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->min, 1, min);
+	if (!ret)
+		ret = macsmc_hwmon_read_key(hwmon->smc, &fan->max, 1, max);
+	if (!ret && (*min <= 0 || *max < *min))
+		ret = -EIO;
+	return ret;
+}
+
+static long macsmc_hwmon_fan_target(const struct macsmc_hwmon_fan *fan,
+				    unsigned int demand, long min, long max)
+{
+	long floor = clamp(fan->smc_floor, 0L, max);
+
+	return clamp(max_t(long, min + (max - min) * demand / 1000, floor), min, max);
+}
+
+/*
+ * Raise the fans the kernel already runs to a demand that grew since their
+ * target was set. Lowering, and a write that fails here, are left to the watch.
+ */
+static void macsmc_hwmon_fans_raise(struct macsmc_hwmon *hwmon)
+{
+	long min, max;
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+		unsigned int demand;
+
+		if (!fan->manual || !fan->kernel || fan->guard_held || fan->release_pending)
+			continue;
+		demand = macsmc_hwmon_fan_demand(hwmon, fan);
+		if (demand <= fan->set_permille ||
+		    macsmc_hwmon_fan_read_range(hwmon, fan, &min, &max))
+			continue;
+		if (macsmc_hwmon_write_fan_key(hwmon, fan, &fan->set,
+					       macsmc_hwmon_fan_target(fan, demand, min, max)) >= 0)
+			fan->set_permille = demand;
+	}
+}
+
 /* Called under fan.lock, only after resolving leases and guard ownership. */
 static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 				   struct macsmc_hwmon_fan *fan, unsigned int step)
@@ -1500,15 +1571,10 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 	/* The ramp lowers a fan that is still ours. It takes none back. */
 	if (!macsmc_hwmon_fan_wanted(hwmon, fan) && !macsmc_hwmon_fan_held(hwmon, fan))
 		fan->ramp_permille = 0;
-	demand = macsmc_hwmon_fan_demand(hwmon, fan);
-	if (!demand)
+	if (!macsmc_hwmon_fan_demand(hwmon, fan))
 		return macsmc_hwmon_fan_set_auto(hwmon, fan);
 
-	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->min, 1, &min);
-	if (!ret)
-		ret = macsmc_hwmon_read_key(hwmon->smc, &fan->max, 1, &max);
-	if (!ret && (min <= 0 || max < min))
-		ret = -EIO;
+	ret = macsmc_hwmon_fan_read_range(hwmon, fan, &min, &max);
 	if (ret)
 		return ret;
 
@@ -1519,9 +1585,11 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 	if (!ret) {
 		long floor = clamp(fan->smc_floor, 0L, max);
 
+		/* The policies may have asked for more while the mode changed. */
+		demand = macsmc_hwmon_fan_demand(hwmon, fan);
 		thermal = min + (max - min) * macsmc_fan_thermal_demand(hwmon) / 1000;
-		target = clamp(max_t(long, min + (max - min) * demand / 1000, floor),
-			       min, max);
+		target = macsmc_hwmon_fan_target(fan, demand, min, max);
+		fan->set_permille = demand;
 		if (fan->kernel &&
 		    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &now) &&
 		    (now == target ||
@@ -1589,6 +1657,7 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 	int unsafe;
 	u32 i;
 
+	guard(mutex)(&hwmon->fan.mode_lock);
 	guard(mutex)(&hwmon->fan.lock);
 
 	if (hwmon->fan.stopped)
@@ -1719,6 +1788,7 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	if (val < 0)
 		return -EINVAL;
 
+	guard(mutex)(&hwmon->fan.mode_lock);
 	guard(mutex)(&hwmon->fan.lock);
 
 	/* While the guard holds the fans at their maximum, only it hands them back. */
@@ -1807,6 +1877,7 @@ int macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
 		return -ENODEV;
 	permille = min(permille, 1000U);
 
+	guard(mutex)(&hwmon->fan.mode_lock);
 	guard(mutex)(&hwmon->fan.lock);
 
 	/* Even while hot: the guard hands the fans back to what is still requested. */
@@ -1938,7 +2009,7 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
 	 * Unlocking or releasing system fan control polls the SMC for up to
 	 * MACSMC_FAN_UNLOCK_TIMEOUT_MS. Drop the chip-wide hwmon lock so thermal
 	 * zones and sensor reads are not stalled while waiting on the SMC;
-	 * hwmon->fan.lock and smc->mutex serialize fan state and SMC accesses.
+	 * the fan locks and smc->mutex serialize fan state and SMC accesses.
 	 */
 	hwmon_unlock(dev);
 	ret = macsmc_hwmon_set_fan(hwmon, channel, val);
@@ -1953,6 +2024,7 @@ static int macsmc_hwmon_fans_restore(struct macsmc_hwmon *hwmon)
 	int ret = 0;
 	u32 i;
 
+	guard(mutex)(&hwmon->fan.mode_lock);
 	guard(mutex)(&hwmon->fan.lock);
 	for (i = 0; i < hwmon->fan.count; i++) {
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
@@ -1973,14 +2045,16 @@ static int macsmc_hwmon_fans_restore(struct macsmc_hwmon *hwmon)
 
 static int macsmc_hwmon_fans_stop(struct macsmc_hwmon *hwmon)
 {
-	scoped_guard(mutex, &hwmon->fan.lock) {
+	/* After a request in flight: it may arm the watch when its wait ends. */
+	scoped_guard(mutex, &hwmon->fan.mode_lock) {
+		guard(mutex)(&hwmon->fan.lock);
 		hwmon->fan.stopped = true;
 		hwmon->fan.cooling_state = 0;
 		macsmc_fan_reset_runtime_state(&hwmon->fan);
 		for (u32 i = 0; i < hwmon->fan.count; i++)
 			hwmon->fan.fans[i].gpu_permille = 0;
 	}
-	/* Not under the lock: the watch takes it. Stopped keeps it from rearming. */
+	/* Not under the locks: the watch takes them. Stopped keeps it from rearming. */
 	cancel_delayed_work_sync(&hwmon->fan.watch);
 	return macsmc_hwmon_fans_restore(hwmon);
 }
@@ -4139,6 +4213,9 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 							       "apple,discover-temperatures");
 	platform_set_drvdata(pdev, hwmon);
 
+	ret = devm_mutex_init(&pdev->dev, &hwmon->fan.mode_lock);
+	if (ret)
+		return ret;
 	ret = devm_mutex_init(&pdev->dev, &hwmon->fan.lock);
 	if (ret)
 		return ret;
