@@ -551,7 +551,8 @@ void brcmf_flowring_configure_addr_mode(struct brcmf_flowring *flow, int ifidx,
 	spin_unlock_irqrestore(&flow->block_lock, flags);
 }
 
-void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
+/* Return true when this ended the connection of a station interface. */
+bool brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
 				u8 peer[ETH_ALEN])
 {
 	struct brcmf_flowring_tdls_entry *prev;
@@ -560,7 +561,7 @@ void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
 	bool sta;
 
 	if (ifidx < 0 || ifidx >= BRCMF_MAX_IFS)
-		return;
+		return false;
 
 	spin_lock_irqsave(&flow->block_lock, flags);
 	sta = flow->addr_mode[ifidx] == ADDR_INDIRECT;
@@ -589,6 +590,7 @@ void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
 	kfree(search);
 
 	brcmf_flowring_delete_open(flow, ifidx, sta ? NULL : peer);
+	return sta;
 }
 
 void brcmf_flowring_add_tdls_peer(struct brcmf_flowring *flow, int ifidx,

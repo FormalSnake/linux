@@ -12,7 +12,9 @@
 #include <linux/netdevice.h>
 #include <linux/pci.h>
 #include <linux/etherdevice.h>
+#include <linux/random.h>
 #include <linux/ratelimit.h>
+#include <linux/unaligned.h>
 
 #include <brcm_hw_ids.h>
 #include <brcmu_utils.h>
@@ -85,6 +87,8 @@
 #define BRCMF_MSGBUF_MAX_PKT_SIZE		2048
 #define BRCMF_MSGBUF_MAX_CTL_PKT_SIZE           8192
 #define BRCMF_MSGBUF_RXBUFPOST_THRESHOLD	32
+#define BRCMF_MSGBUF_RX_MARK_STEP		512
+#define BRCMF_MSGBUF_RX_RELOAD_RETRY		(60 * HZ)
 #define BRCMF_MSGBUF_MAX_IOCTLRESPBUF_POST	8
 #define BRCMF_MSGBUF_MAX_EVENTBUF_POST		8
 
@@ -289,6 +293,7 @@ struct brcmf_msgbuf_pool {
 	u32 *free;
 	u32 nr_free;
 	unsigned long *busy;	/* posted, until its completion */
+	u64 mark;	/* see brcmf_msgbuf_mark_rx_buf(), 0 for none */
 };
 
 struct brcmf_msgbuf {
@@ -306,6 +311,8 @@ struct brcmf_msgbuf {
 	u32 max_rxbufpost;
 	u16 rx_metadata_offset;
 	u32 rxbufpost;
+	bool rx_lost_step;	/* drop data, see brcmf_msgbuf_rx_in_step() */
+	u64 rx_reload_at;	/* earliest next request for a reload */
 
 	u32 max_ioctlrespbuf;
 	u32 cur_ioctlrespbuf;
@@ -558,6 +565,44 @@ static void brcmf_msgbuf_buf_put(struct brcmf_msgbuf_pool *pool, u32 buf)
 }
 
 
+/*
+ * Write the pool's mark at every BRCMF_MSGBUF_RX_MARK_STEP bytes of the data
+ * area. One that is still there below the length a completion gives was not
+ * overwritten: the device wrote less than it reports. The mark is random, so
+ * no sender can put it in a frame.
+ */
+static void brcmf_msgbuf_mark_rx_buf(struct brcmf_msgbuf_pool *pool, u32 buf,
+				     u16 data_offset)
+{
+	void *data = brcmf_msgbuf_buf_cpu(pool, buf) + data_offset;
+	u32 size = pool->buf_size - data_offset;
+	u32 pos;
+
+	for (pos = BRCMF_MSGBUF_RX_MARK_STEP; pos + sizeof(pool->mark) <= size;
+	     pos += BRCMF_MSGBUF_RX_MARK_STEP)
+		put_unaligned(pool->mark, (u64 *)(data + pos));
+}
+
+/*
+ * Tell whether the device left the last mark below the end of a received frame
+ * in place. skb holds the data from offset bytes into the data area on.
+ */
+static bool brcmf_msgbuf_rx_unwritten(struct brcmf_msgbuf_pool *pool,
+				      struct sk_buff *skb, u32 offset)
+{
+	u32 end = offset + skb->len;
+	u32 pos;
+
+	if (!pool->mark || end < BRCMF_MSGBUF_RX_MARK_STEP + sizeof(pool->mark))
+		return false;
+	pos = round_down(end - (u32)sizeof(pool->mark),
+			 BRCMF_MSGBUF_RX_MARK_STEP);
+	if (pos < offset)
+		return false;
+
+	return get_unaligned((u64 *)(skb->data + pos - offset)) == pool->mark;
+}
+
 /* Post a receive buffer whose data starts data_offset bytes into it. */
 static int
 brcmf_msgbuf_alloc_rx_pktid(struct brcmf_msgbuf_pktids *pktids,
@@ -575,6 +620,11 @@ brcmf_msgbuf_alloc_rx_pktid(struct brcmf_msgbuf_pktids *pktids,
 	}
 
 	*physaddr = brcmf_msgbuf_buf_dma(pool, buf);
+	if (pool->mark) {
+		dma_sync_single_for_cpu(pool->dev, *physaddr, pool->buf_size,
+					pool->direction);
+		brcmf_msgbuf_mark_rx_buf(pool, buf, data_offset);
+	}
 	dma_sync_single_for_device(pool->dev, *physaddr, pool->buf_size,
 				   pool->direction);
 
@@ -1402,7 +1452,8 @@ brcmf_msgbuf_delete_peer(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN])
 {
 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
 
-	brcmf_flowring_delete_peer(msgbuf->flow, ifidx, peer);
+	if (brcmf_flowring_delete_peer(msgbuf->flow, ifidx, peer))
+		WRITE_ONCE(msgbuf->rx_lost_step, false);
 }
 
 
@@ -1758,6 +1809,33 @@ exit:
 }
 
 
+/*
+ * The BCM4388 firmware can complete a buffer that it did not write. Every
+ * buffer then holds the frame before the one its completion describes, and a
+ * frame that is longer than the next one is cut short. No data is good from
+ * there on, so ask for a reload and return false for every frame until the
+ * reload attaches this layer again. A refused reload is asked for again later.
+ * The end of a station's connection also lifts this, because the chip may come
+ * back in step with the next one. A client or TDLS peer that leaves does not.
+ */
+static bool brcmf_msgbuf_rx_in_step(struct brcmf_msgbuf *msgbuf,
+				    struct sk_buff *skb, u32 offset)
+{
+	u64 now = get_jiffies_64();
+
+	if (brcmf_msgbuf_rx_unwritten(&msgbuf->rx_data_pool, skb, offset))
+		WRITE_ONCE(msgbuf->rx_lost_step, true);
+	if (!READ_ONCE(msgbuf->rx_lost_step))
+		return true;
+
+	if (time_after_eq64(now, msgbuf->rx_reload_at)) {
+		msgbuf->rx_reload_at = now + BRCMF_MSGBUF_RX_RELOAD_RETRY;
+		brcmf_bus_fw_wedged(msgbuf->drvr->bus_if,
+				    "receive completion for an unwritten buffer");
+	}
+	return false;
+}
+
 static void
 brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 {
@@ -1771,18 +1849,23 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 	struct brcmf_if *ifp;
 
 	rx_complete = (struct msgbuf_rx_complete *)buf;
-	data_offset = le16_to_cpu(rx_complete->data_offset);
+	data_offset = le16_to_cpu(rx_complete->data_offset) ?:
+		      msgbuf->rx_dataoffset;
 	buflen = le16_to_cpu(rx_complete->data_len);
 	idx = le32_to_cpu(rx_complete->msg.request_id);
 	flags = le16_to_cpu(rx_complete->flags);
 
-	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, idx,
-					data_offset ?: msgbuf->rx_dataoffset,
+	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, idx, data_offset,
 					buflen);
 	/* After the copy, so that the refill can post this buffer again. */
 	brcmf_msgbuf_update_rxbufpost_count(msgbuf, 1);
 	if (!skb)
 		return;
+
+	if (!brcmf_msgbuf_rx_in_step(msgbuf, skb, data_offset)) {
+		brcmu_pkt_buf_free_skb(skb);
+		return;
+	}
 
 	if ((flags & BRCMF_MSGBUF_PKT_FLAGS_FRAME_MASK) ==
 	    BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11) {
@@ -2355,6 +2438,7 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 				   BRCMF_MSGBUF_MAX_CTL_PKT_SIZE,
 				   msgbuf->rx_pktids->direction))
 		goto fail;
+	msgbuf->rx_data_pool.mark = get_random_u64() | 1;
 
 	msgbuf->flow = brcmf_flowring_attach(drvr->bus_if->dev,
 					     if_msgbuf->max_flowrings);
