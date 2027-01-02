@@ -25,6 +25,8 @@ struct macsmc_test_context {
 	smc_key last_write_key;
 	size_t last_write_size;
 	u8 last_write_byte;
+	/* Writes of this key fail. */
+	smc_key fail_write_key;
 	/* The saved lane's outbox, and when an event joins it. */
 	u64 outbox[16];
 	unsigned int outbox_in, outbox_out;
@@ -60,6 +62,8 @@ static int macsmc_test_command(struct apple_smc *smc, u64 cmd, u64 arg,
 	if (ctx->seen_count < ARRAY_SIZE(ctx->seen))
 		ctx->seen[ctx->seen_count++] = cmd == SMC_MSG_WRITE_KEY ?
 			get_unaligned((u32 *)ctx->shmem) : arg;
+	if (cmd == SMC_MSG_WRITE_KEY && ctx->fail_write_key && arg == ctx->fail_write_key)
+		return -EIO;
 	if (ret_data && ctx->result >= 0)
 		*ret_data = ctx->data;
 	return ctx->result;
@@ -409,7 +413,7 @@ static void macsmc_sleep_warn_late_test(struct kunit *test)
 	kunit_activate_static_stub(test, apple_smc_outbox_poll, macsmc_test_outbox_poll);
 	ctx->result = 8;
 
-	/* A sleep that cuts the debug link: slpw comes at the noirq suspend, before slpa. */
+	/* slpw comes at the noirq suspend, before slpa. */
 	ctx->smc.sleep_warn_late = true;
 	KUNIT_EXPECT_EQ(test, apple_smc_sleep_enter(&ctx->smc), 0);
 	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_warn_late);
@@ -935,6 +939,65 @@ static void macsmc_wktp_full_wake_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
 	KUNIT_EXPECT_EQ(test, ctx->last_write_size, sizeof(u8));
 	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WAKE_TYPE_FULL);
+}
+
+/* A sleep refused before the noirq suspend: the SMC hears neither slpw nor waka. */
+static void macsmc_sleep_refused_unwarned_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev = macsmc_test_attach_dev(test, ctx);
+
+	pm_suspend_clear_flags();
+	KUNIT_ASSERT_EQ(test, apple_smc_sleep_prepare(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_warn_late);
+
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_warn_late);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_warned);
+}
+
+/*
+ * A commit write that fails after the late warning: no slpa and no notice follow,
+ * and .complete takes back the warning and every setting that was written.
+ */
+static void macsmc_sleep_warned_commit_fails_test(struct kunit *test)
+{
+	const smc_key keys[] = { SMC_KEY(WKTP), SMC_KEY_PMVC };
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev = macsmc_test_attach_dev(test, ctx);
+
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_outbox_poll, macsmc_test_outbox_poll);
+	ctx->smc.sleep_wake_type = true;
+	ctx->smc.sleep_pmvc_set = true;
+	ctx->smc.sleep_pmvc = 0x100;
+
+	for (int i = 0; i < ARRAY_SIZE(keys); i++) {
+		pm_suspend_clear_flags();
+		memset(ctx->shmem, 0, sizeof(ctx->shmem));
+		ctx->seen_count = 0;
+		ctx->fail_write_key = keys[i];
+		ctx->smc.sleep_warn_late = true;
+
+		KUNIT_EXPECT_EQ(test, apple_smc_sleep_enter(&ctx->smc), -EIO);
+		KUNIT_EXPECT_EQ(test, ctx->last_write_key, keys[i]);
+		KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_warned);
+		KUNIT_EXPECT_FALSE(test, ctx->smc.ap_notified);
+		KUNIT_ASSERT_EQ(test, ctx->seen_count, 2U + i);
+		KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(slpw));
+
+		ctx->seen_count = 0;
+		ctx->fail_write_key = 0;
+		apple_smc_complete(dev);
+		KUNIT_ASSERT_EQ(test, ctx->seen_count, 2U);
+		KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(waka));
+		KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
+		KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WKTP_AWAKE);
+		KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_warned);
+		KUNIT_EXPECT_FALSE(test, ctx->smc.wake_silent);
+	}
 }
 
 static void macsmc_wktp_dark_wake_test(struct kunit *test)
@@ -2320,10 +2383,8 @@ static int macsmc_test_begin(struct apple_smc *smc)
 static const struct macsmc_sleep_step {
 	const char *name;
 	int (*run)(struct apple_smc *smc);
-	/* It goes on to tell the SMC of the sleep. */
-	bool warns;
 } macsmc_sleep_steps[] = {
-	{ "prepare", macsmc_test_prepare, true },
+	{ "prepare", macsmc_test_prepare },
 	{ "saved lane", macsmc_test_begin },
 };
 
@@ -2403,11 +2464,11 @@ static void macsmc_sleep_during_command_test(struct kunit *test)
 	slow->first_ms = SMC_TIMEOUT_MS / 5;
 	reader = macsmc_test_reader_start(test, slow);
 	KUNIT_EXPECT_EQ(test, step->run(slow->smc), 0);
+	KUNIT_EXPECT_EQ(test, slow->out, 1U);
 	flush_work(&reader->work);
 	KUNIT_EXPECT_EQ(test, reader->ret, 0);
 	KUNIT_EXPECT_EQ(test, reader->value, 0x1111);
-	KUNIT_EXPECT_EQ(test, slow->out, step->warns ? 2U : 1U);
-	KUNIT_EXPECT_EQ(test, slow->cmds[1].written, step->warns ? SMC_KEY(slpw) : 0U);
+	KUNIT_EXPECT_EQ(test, slow->in, 1U);
 	pm_suspend_clear_flags();
 }
 
@@ -2420,7 +2481,7 @@ static void macsmc_sleep_during_late_command_test(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(slow->smc, 0x1111, &value), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, step->run(slow->smc), 0);
-	KUNIT_EXPECT_EQ(test, slow->out, step->warns ? 2U : 1U);
+	KUNIT_EXPECT_EQ(test, slow->out, 1U);
 	pm_suspend_clear_flags();
 }
 
@@ -2492,6 +2553,8 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE_PARAM(macsmc_write_refused_test, macsmc_reply_gen_params),
 	KUNIT_CASE(macsmc_wktp_probe_test),
 	KUNIT_CASE(macsmc_wktp_full_wake_test),
+	KUNIT_CASE(macsmc_sleep_refused_unwarned_test),
+	KUNIT_CASE(macsmc_sleep_warned_commit_fails_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_post_suspend_test),
 	KUNIT_CASE(macsmc_dark_wake_no_policy_test),

@@ -1105,14 +1105,19 @@ MODULE_DEVICE_TABLE(of, apple_smc_of_match);
  * back. With the cut after slpw, the SMC woke the AP right after the commit, for USB-C_plug
  * or acdetach, in every such sleep (J700, 223 of 223), even with its outbox quiet for 500 ms
  * before the notice. A sleep that cuts the link warns the SMC only after the cut.
+ *
+ * Without a sleep policy every sleep warns that late. MBSE = waka doesn't fully take slpw back:
+ * on a J604 (T8132), slpw and waka with no sleep between them left the fan in the SMC's own mode,
+ * with every later fan request timed out, until a restart. So the SMC is warned once the devices
+ * are down and little is left that can refuse the sleep.
  */
 
 /* The gaps macOS leaves before the AP idle notice and after it. */
 #define SMC_SLEEP_ARM_MS	6
 #define SMC_SLEEP_IDLE_MS	30
 /*
- * Between a late warning (a sleep that cut the debug link) and slpa. macOS's shortest gap
- * was 770 ms; the warning at .prepare leaves 150-500 ms, and those sleeps run to the alarm.
+ * Between a late warning and slpa. macOS's shortest gap was 770 ms; a warning at .prepare left
+ * 150-500 ms, and those sleeps ran to the alarm.
  */
 #define SMC_SLEEP_WARN_MS	200
 
@@ -2494,10 +2499,8 @@ static int apple_smc_sleep_prepare(struct apple_smc *smc)
 		if (apple_smc_read_u8(smc, SMC_KEY(MSME), &msme) == 0 && !msme)
 			apple_smc_write_u8(smc, SMC_KEY(MSME), 1);
 	}
-	if (apple_sleep_debug_link_up())
-		smc->sleep_warn_late = true;
-	else
-		apple_smc_sleep_warn(smc);
+	/* The warning is the noirq suspend's: a sleep refused before that never reaches the SMC. */
+	smc->sleep_warn_late = true;
 
 	if (apple_sleep_smc_defer_notice())
 		return apple_sleep_smc_register_saved(smc->dev, &apple_smc_j813_saved_ops, smc);
@@ -2960,9 +2963,8 @@ static void apple_smc_outbox_poll(struct apple_smc *smc, const char *after,
 		}
 		usleep_range(1000, 1200);
 	}
-	/* A debug cable only. */
-	dev_info(smc->dev, "%s: %u messages in %u ms, the last at %u ms%s\n", after, count, ms,
-		 last, ms >= SMC_OUTBOX_SETTLE_MS ? ", still busy" : "");
+	dev_dbg(smc->dev, "%s: %u messages in %u ms, the last at %u ms%s\n", after, count, ms,
+		last, ms >= SMC_OUTBOX_SETTLE_MS ? ", still busy" : "");
 }
 
 /* The noirq suspend's part, polled: the cut, a late warning, the commit's notices. */
