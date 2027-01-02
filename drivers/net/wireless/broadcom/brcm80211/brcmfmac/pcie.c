@@ -663,8 +663,12 @@ static u16
 brcmf_pcie_read_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
 {
 	u16 *address = devinfo->idxbuf + mem_offset;
+	u16 value = READ_ONCE(*address);
 
-	return (*(address));
+	/* The ring entries this index covers must be read after it. */
+	dma_rmb();
+
+	return value;
 }
 
 
@@ -674,7 +678,12 @@ brcmf_pcie_write_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
 {
 	u16 *address = devinfo->idxbuf + mem_offset;
 
-	*(address) = value;
+	/*
+	 * The firmware polls this index. It must not see it before the entries
+	 * we wrote, nor before we are done reading the entries we give back.
+	 */
+	dma_mb();
+	WRITE_ONCE(*address, value);
 }
 
 
